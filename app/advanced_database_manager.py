@@ -11,10 +11,16 @@ import datetime
 import logging
 import os
 import time
+import sqlite3
+import hashlib
+import json
+import datetime
+import logging
+import os
+import time
 import threading
 import uuid
 import re
-import pickle
 import base64
 import hmac
 import secrets
@@ -28,12 +34,6 @@ import asyncio
 import aiofiles
 import concurrent.futures
 from functools import wraps, lru_cache
-import weakref
-import gc
-import psutil
-import zipfile
-import csv
-import xml.etree.ElementTree as ET
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -464,109 +464,147 @@ class AdvancedDatabaseManager:
             
             # API keys and tokens
             cursor.execute('''
-                CREATE TABLE IF NOT EXISTS api_keys (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    key_name TEXT NOT NULL,
-                    api_key TEXT UNIQUE NOT NULL,
-                    api_secret TEXT,
-                    permissions TEXT DEFAULT '[]',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    expires_at TIMESTAMP,
-                    last_used TIMESTAMP,
-                    usage_count INTEGER DEFAULT 0,
-                    is_active BOOLEAN DEFAULT 1,
-                    rate_limit INTEGER DEFAULT 1000,
-                    FOREIGN KEY (user_id) REFERENCES users (id)
-                )
-            ''')
-            
-            # System health monitoring
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS system_health (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    metric_name TEXT NOT NULL,
-                    metric_value REAL NOT NULL,
-                    status TEXT DEFAULT 'ok',
-                    threshold_warning REAL,
-                    threshold_critical REAL,
-                    recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    metadata TEXT DEFAULT '{}'
-                )
-            ''')
-            
-            # Create indexes for performance
-            indexes = [
-                "CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)",
-                "CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)",
-                "CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)",
-                "CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)",
-                "CREATE INDEX IF NOT EXISTS idx_audit_user_id ON audit_logs(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp)",
-                "CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action)",
-                "CREATE INDEX IF NOT EXISTS idx_files_user_id ON file_uploads(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_analytics_metric ON analytics(metric_name)",
-                "CREATE INDEX IF NOT EXISTS idx_analytics_time ON analytics(recorded_at)",
-                "CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_health_metric ON system_health(metric_name)"
-            ]
-            
-            for index_sql in indexes:
-                cursor.execute(index_sql)
-            
-            conn.commit()
-            logger.info("Advanced database initialized successfully")
-    
-    @contextmanager
-    def get_connection(self):
-        """Get database connection from pool"""
-        conn = None
-        try:
-            conn = self.connection_pool.get_connection()
-            yield conn
-        finally:
-            if conn:
-                self.connection_pool.return_connection(conn)
-    
-    def audit_log(self, user_id: Optional[int], action: AuditAction, resource_type: str,
-                  resource_id: Optional[str] = None, old_values: Optional[Dict] = None,
-                  new_values: Optional[Dict] = None, ip_address: Optional[str] = None,
-                  user_agent: Optional[str] = None, success: bool = True,
-                  error_message: Optional[str] = None, session_id: Optional[str] = None):
-        """Log audit trail"""
-        if not self.audit_enabled:
-            return
-        
-        try:
-            with self.get_connection() as conn:
+                    def search_users_secure(self, query: str, user_role: str = None, limit: int = 100) -> List[Dict[str, Any]]:
+                        """Secure user search with parameterized queries"""
+                        try:
+                            with self.get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute('''
-                    INSERT INTO audit_logs (
-                        user_id, action, resource_type, resource_id, old_values,
-                        new_values, ip_address, user_agent, success, error_message, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (
-                    user_id, action.value, resource_type, resource_id,
-                    json.dumps(old_values) if old_values else None,
-                    json.dumps(new_values) if new_values else None,
-                    ip_address, user_agent, success, error_message, session_id
-                ))
-                conn.commit()
-        except Exception as e:
-            logger.error(f"Failed to log audit trail: {e}")
-    
-    def create_user_advanced(self, username: str, email: str, password: str, role: str = "user",
-                           department: str = None, manager_id: int = None, salary: float = None,
-                           hire_date: datetime.datetime = None, phone_number: str = None) -> Optional[int]:
-        """Create a new user with advanced features"""
-        try:
-            # Validate password policy
-            if not self._validate_password_policy(password):
-                raise ValueError("Password does not meet policy requirements")
+                
+                # Build secure query with parameters
+                base_query = '''
+                    SELECT id, username, email, role, created_at, last_login, is_active, department
+                    FROM users 
+                    WHERE (username LIKE ? OR email LIKE ?)
+                '''
+                params = [f'%{query}%', f'%{query}%']
+                
+                if user_role:
+                    base_query += ' AND role = ?'
+                    params.append(user_role)
+                
+                base_query += ' ORDER BY username LIMIT ?'
+                params.append(limit)
+                
+                cursor.execute(base_query, params)
+                return [dict(row) for row in cursor.fetchall()]
+                
+                        except Exception as e:
+                            logger.error(f"Error searching users: {e}")
+                            return []
+                    metric_name TEXT NOT NULL,
+                        def backup_database_secure(self, backup_path: str) -> bool:
+                            """Backup database securely without shell=True"""
+                            try:
+                                # Validate backup path
+                                backup_dir = os.path.dirname(os.path.abspath(backup_path))
+                                if not os.path.exists(backup_dir):
+                                    os.makedirs(backup_dir)
+
+                                # Use subprocess with proper argument array
+                                cmd = ["sqlite3", self.db_path, ".dump"]
+                                with open(backup_path, 'w') as f:
+                                    result = subprocess.run(
+                    cmd,
+                    stdout=f,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    shell=False
+                                    )
             
-            # Hash password with salt
+                                if result.returncode == 0:
+                                    logger.info(f"Database backed up to {backup_path}")
+                                    return True
+                                else:
+                                    logger.error(f"Backup failed: {result.stderr}")
+                                    return False
+                
+                            except Exception as e:
+                                logger.error(f"Error backing up database: {e}")
+                                return False
+                "CREATE INDEX IF NOT EXISTS idx_analytics_time ON analytics(recorded_at)",
+                    def deserialize_user_data(self, serialized_data: str) -> Optional[Dict[str, Any]]:
+                        """Deserialize user data securely using JSON"""
+                        try:
+                            # Use JSON instead of pickle for safe deserialization
+                            data = json.loads(base64.b64decode(serialized_data).decode())
+                            return data
+                        except Exception as e:
+                            logger.error(f"Deserialization error: {e}")
+                            return None
+    @contextmanager
+    def process_xml_import(self, xml_data: str) -> bool:
+        """Process XML import securely using defusedxml"""
+        try:
+            # Use defusedxml for secure XML parsing
+            from defusedxml import ElementTree as DefusedET
+            from defusedxml.ElementTree import ParseError
+            
+            # Disable external entity processing
+            parser = DefusedET.XMLParser(forbid_dtd=True)
+            root = DefusedET.fromstring(xml_data, parser=parser)
+            
+            for user_elem in root.findall('user'):
+                username = user_elem.find('username').text
+                email = user_elem.find('email').text
+                password = user_elem.find('password').text
+                role = user_elem.find('role').text if user_elem.find('role') is not None else 'user'
+                
+                self.create_user_advanced(username, email, password, role)
+            
+            return True
+            
+        except (ParseError, Exception) as e:
+            logger.error(f"XML import error: {e}")
+            return False
+                        new_values, ip_address, user_agent, success, error_message, session_id
+                        def export_user_data(self, user_id: int, export_format: str = "json") -> Optional[str]:
+                            """Export user data with path sanitization"""
+                            try:
+                                # Get user data
+                                with self.get_connection() as conn:
+                                    cursor = conn.cursor()
+                                    cursor.execute('SELECT * FROM users WHERE id = ?', (user_id,))
+                                    user_data = dict(cursor.fetchone())
+                
+                                    # Get related data
+                                    cursor.execute('SELECT * FROM audit_logs WHERE user_id = ?', (user_id,))
+                                    audit_data = [dict(row) for row in cursor.fetchall()]
+                
+                                    cursor.execute('SELECT * FROM file_uploads WHERE user_id = ?', (user_id,))
+                                    file_data = [dict(row) for row in cursor.fetchall()]
+                
+                                    export_data = {
+                    'user': user_data,
+                    'audit_logs': audit_data,
+                    'files': file_data,
+                    'exported_at': datetime.datetime.now().isoformat()
+                                    }
+                
+                                    # Sanitize filename and use secure path joining
+                                    safe_filename = re.sub(r'[^a-zA-Z0-9_-]', '', f"user_export_{user_id}_{int(time.time())}.{export_format}")
+                                    export_dir = os.path.abspath("exports")
+                                    os.makedirs(export_dir, exist_ok=True)
+                                    file_path = os.path.join(export_dir, safe_filename)
+                
+                                    # Ensure the final path is within the exports directory
+                                    if not os.path.commonpath([file_path, export_dir]) == export_dir:
+                    raise ValueError("Invalid export path")
+                
+                                    if export_format == "json":
+                    with open(file_path, 'w') as f:
+                        json.dump(export_data, f, indent=2, default=str)
+                                    elif export_format == "csv":
+                    with open(file_path, 'w', newline='') as f:
+                        writer = csv.writer(f)
+                        writer.writerow(user_data.keys())
+                        writer.writerow(user_data.values())
+                
+                                    self.audit_log(user_id, AuditAction.EXPORT, "user_data", str(user_id))
+                                    return file_path
+                
+                            except Exception as e:
+                                logger.error(f"Error exporting user data: {e}")
+                                return None
             salt = secrets.token_hex(16)
             password_hash = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 100000)
             password_hash_str = f"{salt}:{password_hash.hex()}"
@@ -1011,26 +1049,53 @@ class AdvancedDatabaseManager:
                 
                 return report
                 
-        except Exception as e:
-            logger.error(f"Error generating system report: {e}")
-            return {'error': str(e)}
-    
-    def start_background_tasks(self):
-        """Start background maintenance tasks"""
-        def cleanup_task():
-            while True:
-                try:
-                    # Clean expired sessions
-                    with self.get_connection() as conn:
-                        cursor = conn.cursor()
-                        cursor.execute('DELETE FROM sessions WHERE expires_at <= CURRENT_TIMESTAMP')
-                        deleted_sessions = cursor.rowcount
-                        
-                        # Clean old audit logs
-                        cutoff_date = datetime.datetime.now() - datetime.timedelta(days=self.data_retention_days)
-                        cursor.execute('DELETE FROM audit_logs WHERE timestamp < ?', (cutoff_date,))
-                        deleted_logs = cursor.rowcount
-                        
+def create_default_admin():
+                
+    """Create default admin user with secure configuration"""
+                
+    try:
+                
+        # Get credentials from environment variables
+                
+        admin_username = os.getenv('ADMIN_USERNAME', 'admin')
+                
+        admin_email = os.getenv('ADMIN_EMAIL', 'admin@enterprise.com')
+                
+        admin_password = os.getenv('ADMIN_PASSWORD')
+        
+                
+        if not admin_password:
+                
+            # Generate a secure random password if not provided
+                
+            admin_password = secrets.token_urlsafe(16)
+                
+            logger.warning(f"Generated random admin password: {admin_password}")
+        
+                
+        admin = advanced_db_manager.authenticate_user_advanced(admin_username, admin_password)
+                
+        if not admin:
+                
+            user_id = advanced_db_manager.create_user_advanced(
+                
+                admin_username, admin_email, admin_password, "super_admin",
+                
+                department="IT", hire_date=datetime.datetime.now()
+                
+            )
+                
+            if user_id:
+                
+                logger.info("Default enterprise admin user created")
+                
+            else:
+                
+                logger.error("Failed to create admin user")
+                
+    except Exception as e:
+                
+        logger.error(f"Error creating admin user: {e}")
                         # Clean old notifications
                         cursor.execute('DELETE FROM notifications WHERE expires_at <= CURRENT_TIMESTAMP')
                         deleted_notifications = cursor.rowcount
