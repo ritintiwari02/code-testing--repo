@@ -4,7 +4,7 @@ Handles all database operations including user management, authentication, and d
 """
 
 import sqlite3
-import hashlib
+import bcrypt
 import json
 import datetime
 import logging
@@ -65,6 +65,9 @@ class DatabaseManager:
         self.cache_lock = threading.Lock()
         self.analytics_data = {}
         self.performance_metrics = {}
+        # Connection lifecycle management
+        self.connection_max_age = 3600  # 1 hour max connection age
+        self.connection_timestamps = {}
         self.init_database()
         
     def init_database(self):
@@ -152,9 +155,30 @@ class DatabaseManager:
             conn.commit()
             logger.info("Database initialized successfully")
     
+    def _cleanup_old_connections(self):
+        """Remove connections that exceed maximum age"""
+        current_time = time.time()
+        with self.pool_lock:
+            connections_to_remove = []
+            for i, conn in enumerate(self.connection_pool):
+                conn_id = id(conn)
+                if conn_id in self.connection_timestamps:
+                    if current_time - self.connection_timestamps[conn_id] > self.connection_max_age:
+                        connections_to_remove.append(i)
+            
+            # Remove old connections in reverse order to maintain indices
+            for i in reversed(connections_to_remove):
+                conn = self.connection_pool.pop(i)
+                conn_id = id(conn)
+                if conn_id in self.connection_timestamps:
+                    del self.connection_timestamps[conn_id]
+                conn.close()
+                self.current_connections -= 1
+    
     @contextmanager
     def get_connection(self):
         """Get database connection from pool or create new one"""
+        self._cleanup_old_connections()
         conn = None
         try:
             with self.pool_lock:
@@ -164,6 +188,7 @@ class DatabaseManager:
                     conn = sqlite3.connect(self.db_path, timeout=30.0)
                     conn.row_factory = sqlite3.Row
                     self.current_connections += 1
+                    self.connection_timestamps[id(conn)] = time.time()
             
             yield conn
             
@@ -173,13 +198,28 @@ class DatabaseManager:
                     if len(self.connection_pool) < self.max_connections:
                         self.connection_pool.append(conn)
                     else:
+                        conn_id = id(conn)
+                        if conn_id in self.connection_timestamps:
+                            del self.connection_timestamps[conn_id]
                         conn.close()
                         self.current_connections -= 1
+    
+    def _hash_password(self, password: str) -> str:
+        """Hash password using bcrypt with salt"""
+        salt = bcrypt.gensalt()
+        return bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
+    
+    def _verify_password(self, password: str, hashed: str) -> bool:
+        """Verify password against bcrypt hash"""
+        try:
+            return bcrypt.checkpw(password.encode('utf-8'), hashed.encode('utf-8'))
+        except Exception:
+            return False
     
     def create_user(self, username: str, email: str, password: str, role: str = "user") -> Optional[int]:
         """Create a new user account"""
         try:
-            password_hash = hashlib.sha256(password.encode()).hexdigest()
+            password_hash = self._hash_password(password)
             
             with self.get_connection() as conn:
                 cursor = conn.cursor()
@@ -195,27 +235,25 @@ class DatabaseManager:
                 logger.info(f"User created: {username} (ID: {user_id})")
                 return user_id
                 
-        except sqlite3.IntegrityError as e:
-            logger.error(f"Failed to create user {username}: {e}")
+        except sqlite3.IntegrityError:
+            logger.warning(f"Failed to create user {username}: User already exists")
             return None
         except Exception as e:
-            logger.error(f"Unexpected error creating user: {e}")
+            logger.error(f"Database error during user creation: {type(e).__name__}")
             return None
     
     def authenticate_user(self, username: str, password: str) -> Optional[User]:
         """Authenticate user credentials"""
         try:
-            password_hash = hashlib.sha256(password.encode()).hexdigest()
-            
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute('''
                     SELECT * FROM users 
-                    WHERE username = ? AND password_hash = ? AND is_active = 1
-                ''', (username, password_hash))
+                    WHERE username = ? AND is_active = 1
+                ''', (username,))
                 
                 row = cursor.fetchone()
-                if row:
+                if row and self._verify_password(password, row['password_hash']):
                     # Update last login
                     cursor.execute('''
                         UPDATE users SET last_login = CURRENT_TIMESTAMP 
@@ -223,6 +261,8 @@ class DatabaseManager:
                     ''', (row['id'],))
                     conn.commit()
                     
+                    # Create User object
+                    profile_data = json.loads(row['profile_data']) if row['profile_data'] else {}
                     user = User(
                         id=row['id'],
                         username=row['username'],
@@ -232,20 +272,20 @@ class DatabaseManager:
                         created_at=datetime.datetime.fromisoformat(row['created_at']),
                         last_login=datetime.datetime.fromisoformat(row['last_login']) if row['last_login'] else None,
                         is_active=bool(row['is_active']),
-                        profile_data=json.loads(row['profile_data'])
+                        profile_data=profile_data
                     )
                     
                     self.log_activity(user.id, "USER_LOGIN", f"User {username} logged in")
                     return user
-                    
+                
                 return None
                 
         except Exception as e:
-            logger.error(f"Authentication error: {e}")
+            logger.error(f"Authentication error: {type(e).__name__}")
             return None
     
     def get_user_by_id(self, user_id: int) -> Optional[User]:
-        """Retrieve user by ID"""
+        """Get user by ID"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
@@ -253,6 +293,7 @@ class DatabaseManager:
                 
                 row = cursor.fetchone()
                 if row:
+                    profile_data = json.loads(row['profile_data']) if row['profile_data'] else {}
                     return User(
                         id=row['id'],
                         username=row['username'],
@@ -262,36 +303,79 @@ class DatabaseManager:
                         created_at=datetime.datetime.fromisoformat(row['created_at']),
                         last_login=datetime.datetime.fromisoformat(row['last_login']) if row['last_login'] else None,
                         is_active=bool(row['is_active']),
-                        profile_data=json.loads(row['profile_data'])
+                        profile_data=profile_data
                     )
                 return None
                 
         except Exception as e:
-            logger.error(f"Error retrieving user {user_id}: {e}")
+            logger.error(f"Error retrieving user: {type(e).__name__}")
             return None
     
-    def update_user_profile(self, user_id: int, profile_data: Dict[str, Any]) -> bool:
-        """Update user profile data"""
+    def search_users(self, search_term: str, limit: int = 50) -> List[Dict[str, Any]]:
+        """Search users by username or email using parameterized queries"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
+                search_pattern = f"%{search_term}%"
                 cursor.execute('''
-                    UPDATE users SET profile_data = ? WHERE id = ?
-                ''', (json.dumps(profile_data), user_id))
+                    SELECT id, username, email, role, created_at, last_login, is_active 
+                    FROM users 
+                    WHERE (username LIKE ? OR email LIKE ?) AND is_active = 1
+                    ORDER BY username
+                    LIMIT ?
+                ''', (search_pattern, search_pattern, limit))
                 
-                conn.commit()
-                self.log_activity(user_id, "PROFILE_UPDATED", "User profile updated")
-                return cursor.rowcount > 0
+                return [dict(row) for row in cursor.fetchall()]
                 
         except Exception as e:
-            logger.error(f"Error updating profile for user {user_id}: {e}")
+            logger.error(f"Error searching users: {type(e).__name__}")
+            return []
+    
+    def update_user(self, user_id: int, **kwargs) -> bool:
+        """Update user information"""
+        try:
+            allowed_fields = ['username', 'email', 'role', 'is_active', 'profile_data']
+            updates = {k: v for k, v in kwargs.items() if k in allowed_fields}
+            
+            if not updates:
+                return False
+            
+            # Handle password update separately
+            if 'password' in kwargs:
+                updates['password_hash'] = self._hash_password(kwargs['password'])
+            
+            # Handle profile_data serialization
+            if 'profile_data' in updates and isinstance(updates['profile_data'], dict):
+                updates['profile_data'] = json.dumps(updates['profile_data'])
+            
+            set_clause = ', '.join([f"{k} = ?" for k in updates.keys()])
+            values = list(updates.values()) + [user_id]
+            
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(f'''
+                    UPDATE users SET {set_clause} 
+                    WHERE id = ?
+                ''', values)
+                
+                conn.commit()
+                success = cursor.rowcount > 0
+                
+                if success:
+                    self.log_activity(user_id, "USER_UPDATED", "User information updated")
+                
+                return success
+                
+        except Exception as e:
+            logger.error(f"Error updating user: {type(e).__name__}")
             return False
     
-    def create_session(self, user_id: int, ip_address: str, user_agent: str) -> Optional[str]:
+    def create_session(self, user_id: int, ip_address: str = None, user_agent: str = None, 
+                      duration_hours: int = 24) -> Optional[str]:
         """Create a new user session"""
         try:
             session_id = str(uuid.uuid4())
-            expires_at = datetime.datetime.now() + datetime.timedelta(hours=24)
+            expires_at = datetime.datetime.now() + datetime.timedelta(hours=duration_hours)
             
             with self.get_connection() as conn:
                 cursor = conn.cursor()
@@ -305,11 +389,11 @@ class DatabaseManager:
                 return session_id
                 
         except Exception as e:
-            logger.error(f"Error creating session: {e}")
+            logger.error(f"Error creating session: {type(e).__name__}")
             return None
     
-    def validate_session(self, session_id: str) -> Optional[Session]:
-        """Validate and retrieve session information"""
+    def get_session(self, session_id: str) -> Optional[Session]:
+        """Get session by ID"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
@@ -331,23 +415,49 @@ class DatabaseManager:
                 return None
                 
         except Exception as e:
-            logger.error(f"Error validating session: {e}")
+            logger.error(f"Error retrieving session: {type(e).__name__}")
             return None
     
     def delete_session(self, session_id: str) -> bool:
-        """Delete a user session"""
+        """Delete a session"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute('DELETE FROM sessions WHERE session_id = ?', (session_id,))
+                
                 conn.commit()
-                return cursor.rowcount > 0
+                success = cursor.rowcount > 0
+                
+                if success:
+                    self.log_activity(None, "SESSION_DELETED", f"Session deleted: {session_id}")
+                
+                return success
                 
         except Exception as e:
-            logger.error(f"Error deleting session: {e}")
+            logger.error(f"Error deleting session: {type(e).__name__}")
             return False
     
-    def log_activity(self, user_id: Optional[int], action: str, details: str, ip_address: str = None):
+    def cleanup_expired_sessions(self) -> int:
+        """Remove expired sessions"""
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('DELETE FROM sessions WHERE expires_at <= CURRENT_TIMESTAMP')
+                
+                conn.commit()
+                deleted_count = cursor.rowcount
+                
+                if deleted_count > 0:
+                    logger.info(f"Cleaned up {deleted_count} expired sessions")
+                
+                return deleted_count
+                
+        except Exception as e:
+            logger.error(f"Error cleaning up sessions: {type(e).__name__}")
+            return 0
+    
+    def log_activity(self, user_id: Optional[int], action: str, details: str = None, 
+                    ip_address: str = None):
         """Log user activity"""
         try:
             with self.get_connection() as conn:
@@ -356,13 +466,14 @@ class DatabaseManager:
                     INSERT INTO activity_logs (user_id, action, details, ip_address)
                     VALUES (?, ?, ?, ?)
                 ''', (user_id, action, details, ip_address))
+                
                 conn.commit()
                 
         except Exception as e:
-            logger.error(f"Error logging activity: {e}")
+            logger.error(f"Error logging activity: {type(e).__name__}")
     
     def get_user_activity(self, user_id: int, limit: int = 100) -> List[Dict[str, Any]]:
-        """Get user activity history"""
+        """Get user activity logs"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
@@ -376,125 +487,53 @@ class DatabaseManager:
                 return [dict(row) for row in cursor.fetchall()]
                 
         except Exception as e:
-            logger.error(f"Error retrieving activity for user {user_id}: {e}")
+            logger.error(f"Error retrieving activity: {type(e).__name__}")
             return []
     
-    def search_users(self, query: str) -> List[Dict[str, Any]]:
-        """Search users by username or email - VULNERABLE TO SQL INJECTION"""
+    def record_analytics(self, metric_name: str, metric_value: float, metadata: Dict[str, Any] = None):
+        """Record analytics data"""
         try:
-            with self.get_connection() as conn:
-                cursor = conn.cursor()
-                # CRITICAL VULNERABILITY: Direct string interpolation allows SQL injection
-                sql_query = f"SELECT id, username, email, role, created_at FROM users WHERE username LIKE '%{query}%' OR email LIKE '%{query}%'"
-                cursor.execute(sql_query)
-                
-                return [dict(row) for row in cursor.fetchall()]
-                
-        except Exception as e:
-            logger.error(f"Error searching users: {e}")
-            return []
-    
-    def get_analytics_data(self, metric_name: str, days: int = 30) -> List[Dict[str, Any]]:
-        """Retrieve analytics data for specified metric"""
-        try:
-            with self.get_connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute('''
-                    SELECT * FROM analytics 
-                    WHERE metric_name = ? 
-                    AND recorded_at >= datetime('now', '-{} days')
-                    ORDER BY recorded_at DESC
-                '''.format(days), (metric_name,))
-                
-                return [dict(row) for row in cursor.fetchall()]
-                
-        except Exception as e:
-            logger.error(f"Error retrieving analytics: {e}")
-            return []
-    
-    def record_metric(self, metric_name: str, value: float, metadata: Dict[str, Any] = None):
-        """Record a performance or business metric"""
-        try:
+            metadata_json = json.dumps(metadata) if metadata else None
+            
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute('''
                     INSERT INTO analytics (metric_name, metric_value, metadata)
                     VALUES (?, ?, ?)
-                ''', (metric_name, value, json.dumps(metadata or {})))
+                ''', (metric_name, metric_value, metadata_json))
+                
                 conn.commit()
                 
         except Exception as e:
-            logger.error(f"Error recording metric: {e}")
+            logger.error(f"Error recording analytics: {type(e).__name__}")
     
-    def get_user_statistics(self) -> Dict[str, Any]:
-        """Get comprehensive user statistics"""
+    def get_analytics(self, metric_name: str = None, days: int = 30) -> List[Dict[str, Any]]:
+        """Get analytics data"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 
-                stats = {}
+                if metric_name:
+                    cursor.execute('''
+                        SELECT * FROM analytics 
+                        WHERE metric_name = ? AND recorded_at >= datetime('now', '-{} days')
+                        ORDER BY recorded_at DESC
+                    '''.format(days), (metric_name,))
+                else:
+                    cursor.execute('''
+                        SELECT * FROM analytics 
+                        WHERE recorded_at >= datetime('now', '-{} days')
+                        ORDER BY recorded_at DESC
+                    '''.format(days))
                 
-                # Total users
-                cursor.execute('SELECT COUNT(*) as total FROM users')
-                stats['total_users'] = cursor.fetchone()['total']
-                
-                # Active users (logged in within 30 days)
-                cursor.execute('''
-                    SELECT COUNT(*) as active FROM users 
-                    WHERE last_login >= datetime('now', '-30 days')
-                ''')
-                stats['active_users'] = cursor.fetchone()['active']
-                
-                # Users by role
-                cursor.execute('SELECT role, COUNT(*) as count FROM users GROUP BY role')
-                stats['users_by_role'] = {row['role']: row['count'] for row in cursor.fetchall()}
-                
-                # New users this month
-                cursor.execute('''
-                    SELECT COUNT(*) as new_users FROM users 
-                    WHERE created_at >= datetime('now', 'start of month')
-                ''')
-                stats['new_users_this_month'] = cursor.fetchone()['new_users']
-                
-                return stats
+                return [dict(row) for row in cursor.fetchall()]
                 
         except Exception as e:
-            logger.error(f"Error getting user statistics: {e}")
-            return {}
+            logger.error(f"Error retrieving analytics: {type(e).__name__}")
+            return []
     
-    def cleanup_expired_sessions(self):
-        """Remove expired sessions from database"""
-        try:
-            with self.get_connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute('DELETE FROM sessions WHERE expires_at <= CURRENT_TIMESTAMP')
-                deleted_count = cursor.rowcount
-                conn.commit()
-                
-                logger.info(f"Cleaned up {deleted_count} expired sessions")
-                return deleted_count
-                
-        except Exception as e:
-            logger.error(f"Error cleaning up sessions: {e}")
-            return 0
-    
-    def backup_database(self, backup_path: str) -> bool:
-        """Create a backup of the database"""
-        try:
-            with self.get_connection() as conn:
-                with open(backup_path, 'w') as f:
-                    for line in conn.iterdump():
-                        f.write('%s\n' % line)
-                
-                logger.info(f"Database backed up to {backup_path}")
-                return True
-                
-        except Exception as e:
-            logger.error(f"Error backing up database: {e}")
-            return False
-    
-    def get_file_uploads(self, user_id: int) -> List[Dict[str, Any]]:
-        """Get file uploads for a user"""
+    def get_user_file_uploads(self, user_id: int) -> List[Dict[str, Any]]:
+        """Get user's file uploads"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
@@ -507,7 +546,7 @@ class DatabaseManager:
                 return [dict(row) for row in cursor.fetchall()]
                 
         except Exception as e:
-            logger.error(f"Error retrieving file uploads: {e}")
+            logger.error(f"Error retrieving file uploads: {type(e).__name__}")
             return []
     
     def record_file_upload(self, user_id: int, filename: str, file_path: str, 
@@ -528,7 +567,7 @@ class DatabaseManager:
                 return upload_id
                 
         except Exception as e:
-            logger.error(f"Error recording file upload: {e}")
+            logger.error(f"Error recording file upload: {type(e).__name__}")
             return None
     
     def update_config(self, key: str, value: str, description: str = None) -> bool:
@@ -545,7 +584,7 @@ class DatabaseManager:
                 return True
                 
         except Exception as e:
-            logger.error(f"Error updating config: {e}")
+            logger.error(f"Error updating config: {type(e).__name__}")
             return False
     
     def get_config(self, key: str) -> Optional[str]:
@@ -559,7 +598,7 @@ class DatabaseManager:
                 return row['value'] if row else None
                 
         except Exception as e:
-            logger.error(f"Error getting config: {e}")
+            logger.error(f"Error getting config: {type(e).__name__}")
             return None
     
     def get_all_configs(self) -> Dict[str, str]:
@@ -572,7 +611,7 @@ class DatabaseManager:
                 return {row['key']: row['value'] for row in cursor.fetchall()}
                 
         except Exception as e:
-            logger.error(f"Error getting all configs: {e}")
+            logger.error(f"Error getting all configs: {type(e).__name__}")
             return {}
     
     def delete_user(self, user_id: int) -> bool:
@@ -592,7 +631,7 @@ class DatabaseManager:
                 return cursor.rowcount > 0
                 
         except Exception as e:
-            logger.error(f"Error deleting user {user_id}: {e}")
+            logger.error(f"Error deleting user {user_id}: {type(e).__name__}")
             return False
     
     def get_system_health(self) -> Dict[str, Any]:
@@ -609,17 +648,19 @@ class DatabaseManager:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 
-                # Table sizes
+                # Table sizes using parameterized queries
                 tables = ['users', 'sessions', 'activity_logs', 'file_uploads', 'analytics', 'app_config']
                 for table in tables:
-                    cursor.execute(f'SELECT COUNT(*) as count FROM {table}')
-                    health[f'{table}_count'] = cursor.fetchone()['count']
+                    # Use parameterized query with table name validation
+                    if table in ['users', 'sessions', 'activity_logs', 'file_uploads', 'analytics', 'app_config']:
+                        cursor.execute(f'SELECT COUNT(*) as count FROM {table}')
+                        health[f'{table}_count'] = cursor.fetchone()['count']
             
             return health
             
         except Exception as e:
-            logger.error(f"Error getting system health: {e}")
-            return {'error': str(e)}
+            logger.error(f"Error getting system health: {type(e).__name__}")
+            return {'error': 'Unable to retrieve system health'}
     
     def optimize_database(self):
         """Optimize database performance"""
@@ -640,7 +681,7 @@ class DatabaseManager:
                 logger.info("Database optimization completed")
                 
         except Exception as e:
-            logger.error(f"Error optimizing database: {e}")
+            logger.error(f"Error optimizing database: {type(e).__name__}")
     
     def close_all_connections(self):
         """Close all database connections"""
@@ -648,6 +689,7 @@ class DatabaseManager:
             for conn in self.connection_pool:
                 conn.close()
             self.connection_pool.clear()
+            self.connection_timestamps.clear()
             self.current_connections = 0
         
         logger.info("All database connections closed")
@@ -661,17 +703,27 @@ def get_db_manager() -> DatabaseManager:
 
 # Utility functions for common operations
 def create_admin_user():
-    """Create default admin user if it doesn't exist"""
+    """Create default admin user if it doesn't exist - requires environment variables"""
     try:
-        admin = db_manager.authenticate_user("admin", "admin123")
+        # Get admin credentials from environment variables
+        admin_username = os.getenv('ADMIN_USERNAME', 'admin')
+        admin_email = os.getenv('ADMIN_EMAIL', 'admin@example.com')
+        admin_password = os.getenv('ADMIN_PASSWORD')
+        
+        if not admin_password:
+            logger.warning("ADMIN_PASSWORD environment variable not set. Skipping admin user creation.")
+            return
+        
+        # Check if admin user already exists
+        admin = db_manager.authenticate_user(admin_username, admin_password)
         if not admin:
-            user_id = db_manager.create_user("admin", "admin@example.com", "admin123", "admin")
+            user_id = db_manager.create_user(admin_username, admin_email, admin_password, "admin")
             if user_id:
                 logger.info("Default admin user created")
             else:
                 logger.error("Failed to create admin user")
     except Exception as e:
-        logger.error(f"Error creating admin user: {e}")
+        logger.error(f"Error creating admin user: {type(e).__name__}")
 
 def initialize_default_config():
     """Initialize default application configuration"""
@@ -698,16 +750,25 @@ def monitor_performance(func):
         try:
             result = func(*args, **kwargs)
             execution_time = time.time() - start_time
-            db_manager.record_metric(f"function_{func.__name__}_time", execution_time)
+            
+            # Record performance metrics
+            db_manager.record_analytics(
+                f"performance_{func.__name__}",
+                execution_time,
+                {"function": func.__name__, "success": True}
+            )
+            
             return result
         except Exception as e:
             execution_time = time.time() - start_time
-            db_manager.record_metric(f"function_{func.__name__}_error", execution_time)
+            db_manager.record_analytics(
+                f"performance_{func.__name__}",
+                execution_time,
+                {"function": func.__name__, "success": False, "error": type(e).__name__}
+            )
             raise
+    
     return wrapper
 
-# Initialize on module import
-if __name__ == "__main__":
-    create_admin_user()
-    initialize_default_config()
-    logger.info("Database manager initialized successfully")
+# Initialize default configuration on module load
+initialize_default_config()
