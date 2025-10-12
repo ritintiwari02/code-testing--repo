@@ -7,10 +7,12 @@ from marshmallow import Schema, fields, ValidationError, validate
 from functools import wraps
 import logging
 import time
+import re
 from datetime import datetime, timedelta
 from typing import Dict, Any, Optional
 import secrets
 import hashlib
+import bcrypt
 
 from app.models.user_model import UserModel
 from app.database_manager import get_db_manager
@@ -18,6 +20,9 @@ from app.database_manager import get_db_manager
 # Configure secure logging
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+# Security logger for authentication events
+security_logger = logging.getLogger('security')
 
 # Rate limiting storage (in production, use Redis)
 _rate_limit_storage = {}
@@ -113,7 +118,7 @@ def rate_limit(max_requests: int = 5, window_seconds: int = 60, key_func=None):
             
             # Check rate limit
             if len(_rate_limit_storage[key]) >= max_requests:
-                logger.warning(f"Rate limit exceeded for key: {key}")
+                security_logger.warning(f"Rate limit exceeded for key: {key}")
                 return jsonify({
                     'error': 'Too many requests. Please try again later.',
                     'retry_after': window_seconds
@@ -149,7 +154,7 @@ def require_admin(f):
             return jsonify({'error': 'Authentication required'}), 401
         
         if session.get('role') != 'admin':
-            logger.warning(f"Unauthorized admin access attempt by user {session.get('user_id')}")
+            security_logger.warning(f"Unauthorized admin access attempt by user {session.get('user_id')}")
             return jsonify({'error': 'Admin privileges required'}), 403
             
         return f(*args, **kwargs)
@@ -217,84 +222,123 @@ def _sanitize_error_message(error: Exception) -> str:
     # Return generic message to client
     return "An internal error occurred. Please try again later."
 
+def _validate_password_strength(password: str) -> tuple[bool, str]:
+    """Validate password strength according to security policy"""
+    if len(password) < 8:
+        return False, "Password must be at least 8 characters long"
+    
+    if len(password) > 128:
+        return False, "Password must not exceed 128 characters"
+    
+    # Check for complexity requirements
+    has_upper = bool(re.search(r'[A-Z]', password))
+    has_lower = bool(re.search(r'[a-z]', password))
+    has_digit = bool(re.search(r'\d', password))
+    has_special = bool(re.search(r'[!@#$%^&*(),.?":{}|<>]', password))
+    
+    complexity_count = sum([has_upper, has_lower, has_digit, has_special])
+    
+    if complexity_count < 3:
+        return False, "Password must contain at least 3 of: uppercase, lowercase, digits, special characters"
+    
+    return True, "Password meets security requirements"
+
+def _hash_password(password: str) -> str:
+    """Securely hash password using bcrypt"""
+    salt = bcrypt.gensalt(rounds=12)
+    return bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
+
+def _verify_password(password: str, hashed: str) -> bool:
+    """Verify password against hash"""
+    try:
+        return bcrypt.checkpw(password.encode('utf-8'), hashed.encode('utf-8'))
+    except Exception:
+        return False
+
 # ============================================================================
-# SECURE SESSION CONFIGURATION
+# SECURE SESSION MANAGEMENT
 # ============================================================================
 
-def configure_secure_session(app):
-    """Configure secure session settings"""
-    app.config.update(
-        # Session security
-        SESSION_COOKIE_SECURE=True,  # HTTPS only
-        SESSION_COOKIE_HTTPONLY=True,  # No JavaScript access
-        SESSION_COOKIE_SAMESITE='Lax',  # CSRF protection
-        PERMANENT_SESSION_LIFETIME=timedelta(hours=1),  # 1 hour timeout
-        
-        # Generate secure secret key if not set
-        SECRET_KEY=app.config.get('SECRET_KEY') or secrets.token_hex(32),
-        
-        # Additional security headers
-        SECURITY_HEADERS={
-            'X-Content-Type-Options': 'nosniff',
-            'X-Frame-Options': 'DENY',
-            'X-XSS-Protection': '1; mode=block'
-        }
-    )
+def _create_secure_session(user_data: Dict[str, Any]) -> None:
+    """Create a secure session with proper configuration"""
+    # Clear any existing session data
+    session.clear()
+    
+    # Set session data
+    session['user_id'] = user_data['id']
+    session['username'] = user_data['username']
+    session['role'] = user_data.get('role', 'user')
+    session['created_at'] = time.time()
+    session['last_activity'] = time.time()
+    
+    # Generate session token for additional security
+    session['session_token'] = secrets.token_urlsafe(32)
+    
+    # Make session permanent with configured timeout
+    session.permanent = True
+    
+    security_logger.info(f"Secure session created for user {user_data['username']} (ID: {user_data['id']})")
+
+def _update_session_activity() -> None:
+    """Update session activity timestamp"""
+    if 'user_id' in session:
+        session['last_activity'] = time.time()
 
 # ============================================================================
-# SECURE ROUTE IMPLEMENTATIONS
+# API ROUTES WITH COMPREHENSIVE SECURITY
 # ============================================================================
 
 @user_bp.route('/register', methods=['POST'])
 @rate_limit(max_requests=3, window_seconds=300)  # 3 attempts per 5 minutes
 @validate_json_input(UserRegistrationSchema)
-def register_user():
-    """Register a new user with comprehensive security validation"""
+def register():
+    """
+    User registration endpoint with comprehensive security validation
+    """
     try:
         data = request.validated_data
         
-        # Create user model with validated data
-        user = UserModel(
-            username=data['username'],
-            email=data['email'],
-            role=data['role'],
-            profile_data=data['profile_data']
-        )
+        # Additional password strength validation
+        is_strong, message = _validate_password_strength(data['password'])
+        if not is_strong:
+            return jsonify({'error': message}), 400
         
-        # Comprehensive validation using the model's built-in methods
-        if not user.validate_username():
-            return jsonify({'error': 'Invalid username format'}), 400
+        # Check if user already exists
+        db_manager = get_db_manager()
+        existing_user = db_manager.get_user_by_username(data['username'])
+        if existing_user:
+            security_logger.warning(f"Registration attempt with existing username: {data['username']}")
+            return jsonify({'error': 'Username already exists'}), 409
         
-        if not user.validate_email():
-            return jsonify({'error': 'Invalid email format'}), 400
+        existing_email = db_manager.get_user_by_email(data['email'])
+        if existing_email:
+            security_logger.warning(f"Registration attempt with existing email: {data['email']}")
+            return jsonify({'error': 'Email already registered'}), 409
         
-        if not user.validate_role():
-            return jsonify({'error': 'Invalid role specified'}), 400
+        # Hash password securely
+        hashed_password = _hash_password(data['password'])
         
-        is_valid, message = user.validate_profile_data()
-        if not is_valid:
-            return jsonify({'error': f'Profile validation failed: {message}'}), 400
+        # Create user with validated data
+        user_data = {
+            'username': data['username'],
+            'email': data['email'],
+            'password_hash': hashed_password,
+            'role': data['role'],
+            'profile_data': data['profile_data'],
+            'is_active': True,
+            'created_at': datetime.utcnow(),
+            'last_login': None
+        }
         
-        # Hash password with built-in security
-        try:
-            user.hash_password(data['password'])
-        except ValueError as e:
-            return jsonify({'error': str(e)}), 400
+        user_id = db_manager.create_user(user_data)
         
-        # Create user in database
-        db = get_db_manager()
-        user_id = db.create_user(user.username, user.email, user.password_hash, user.role)
+        security_logger.info(f"New user registered: {data['username']} (ID: {user_id})")
         
-        if user_id:
-            logger.info(f"User registered successfully: {user.username}")
-            return jsonify({
-                'message': 'User created successfully',
-                'user_id': user_id
-            }), 201
-        else:
-            logger.warning(f"Failed to create user: {user.username}")
-            return jsonify({'error': 'Failed to create user'}), 500
-            
+        return jsonify({
+            'message': 'User registered successfully',
+            'user_id': user_id
+        }), 201
+        
     except Exception as e:
         error_message = _sanitize_error_message(e)
         return jsonify({'error': error_message}), 500
@@ -302,102 +346,44 @@ def register_user():
 @user_bp.route('/login', methods=['POST'])
 @rate_limit(max_requests=5, window_seconds=300)  # 5 attempts per 5 minutes
 @validate_json_input(UserLoginSchema)
-def login_user():
-    """Authenticate user login with enhanced security"""
+def login():
+    """
+    User login endpoint with secure authentication
+    """
     try:
         data = request.validated_data
-        username = data['username']
-        password = data['password']
         
         # Get user from database
-        db = get_db_manager()
-        user = db.authenticate_user(username, password)
+        db_manager = get_db_manager()
+        user = db_manager.get_user_by_username(data['username'])
         
-        if user:
-            # Clear any existing session data
-            session.clear()
-            
-            # Create secure session
-            session.permanent = True
-            session['user_id'] = user.id
-            session['username'] = user.username
-            session['role'] = user.role.value if hasattr(user.role, 'value') else user.role
-            session['created_at'] = time.time()
-            session['csrf_token'] = secrets.token_hex(16)
-            
-            logger.info(f"Successful login for user: {username}")
-            
-            return jsonify({
-                'message': 'Login successful',
-                'user': {
-                    'id': user.id,
-                    'username': user.username,
-                    'role': user.role.value if hasattr(user.role, 'value') else user.role
-                },
-                'csrf_token': session['csrf_token']
-            }), 200
-        else:
-            logger.warning(f"Failed login attempt for username: {username}")
+        if not user or not _verify_password(data['password'], user.get('password_hash', '')):
+            security_logger.warning(f"Failed login attempt for username: {data['username']} from IP: {request.remote_addr}")
+            # Use generic error message to prevent username enumeration
             return jsonify({'error': 'Invalid credentials'}), 401
-            
-    except Exception as e:
-        error_message = _sanitize_error_message(e)
-        return jsonify({'error': error_message}), 500
-
-@user_bp.route('/profile', methods=['PUT'])
-@require_auth
-@rate_limit(max_requests=10, window_seconds=300)  # 10 updates per 5 minutes
-@validate_json_input(ProfileUpdateSchema)
-def update_profile():
-    """Update user profile with proper authorization checks"""
-    try:
-        data = request.validated_data
-        user_id = session['user_id']
-        current_user_role = session.get('role', 'user')
         
-        # Separate admin-only fields from regular profile data
-        admin_only_fields = {'role', 'is_active'}
-        admin_updates = {}
-        profile_updates = {}
+        # Check if user is active
+        if not user.get('is_active', False):
+            security_logger.warning(f"Login attempt for inactive user: {data['username']}")
+            return jsonify({'error': 'Account is disabled'}), 403
         
-        for key, value in data.items():
-            if key in admin_only_fields:
-                admin_updates[key] = value
-            else:
-                profile_updates[key] = value
+        # Update last login timestamp
+        db_manager.update_user_last_login(user['id'])
         
-        # Check authorization for admin-only fields
-        if admin_updates and current_user_role != 'admin':
-            logger.warning(f"Unauthorized admin field access attempt by user {user_id}")
-            return jsonify({
-                'error': 'Insufficient privileges to modify admin fields',
-                'admin_fields': list(admin_updates.keys())
-            }), 403
+        # Create secure session
+        _create_secure_session(user)
         
-        # Validate profile data if present
-        if 'profile_data' in profile_updates:
-            # Create temporary user model for validation
-            temp_user = UserModel(profile_data=profile_updates['profile_data'])
-            is_valid, message = temp_user.validate_profile_data()
-            if not is_valid:
-                return jsonify({'error': f'Profile validation failed: {message}'}), 400
+        security_logger.info(f"Successful login for user: {data['username']} (ID: {user['id']})")
         
-        # Update profile in database
-        db = get_db_manager()
-        
-        # Update regular profile data
-        if profile_updates:
-            success = db.update_user_profile(user_id, profile_updates.get('profile_data', {}))
-            if not success:
-                return jsonify({'error': 'Failed to update profile'}), 500
-        
-        # Update admin fields if authorized
-        if admin_updates:
-            # This would require additional database methods
-            logger.info(f"Admin updates applied by user {user_id}: {admin_updates}")
-        
-        logger.info(f"Profile updated successfully for user {user_id}")
-        return jsonify({'message': 'Profile updated successfully'}), 200
+        return jsonify({
+            'message': 'Login successful',
+            'user': {
+                'id': user['id'],
+                'username': user['username'],
+                'role': user['role'],
+                'email': user['email']
+            }
+        }), 200
         
     except Exception as e:
         error_message = _sanitize_error_message(e)
@@ -405,82 +391,215 @@ def update_profile():
 
 @user_bp.route('/logout', methods=['POST'])
 @require_auth
-def logout_user():
-    """Secure user logout"""
+def logout():
+    """
+    User logout endpoint with secure session cleanup
+    """
     try:
         user_id = session.get('user_id')
+        username = session.get('username')
+        
+        # Clear session
         session.clear()
         
-        logger.info(f"User logged out successfully: {user_id}")
-        return jsonify({'message': 'Logged out successfully'}), 200
+        security_logger.info(f"User logged out: {username} (ID: {user_id})")
+        
+        return jsonify({'message': 'Logout successful'}), 200
         
     except Exception as e:
         error_message = _sanitize_error_message(e)
         return jsonify({'error': error_message}), 500
 
-@user_bp.route('/admin/users', methods=['GET'])
-@require_admin
-@rate_limit(max_requests=20, window_seconds=60)
-def list_users():
-    """Admin-only endpoint to list users"""
+@user_bp.route('/profile', methods=['GET'])
+@require_auth
+def get_profile():
+    """
+    Get user profile with secure data filtering
+    """
     try:
-        db = get_db_manager()
-        # This would require implementing a secure user listing method
-        # that doesn't expose sensitive information
+        _update_session_activity()
         
-        logger.info(f"Admin user list accessed by user {session['user_id']}")
+        user_id = session['user_id']
+        db_manager = get_db_manager()
+        user = db_manager.get_user_by_id(user_id)
+        
+        if not user:
+            return jsonify({'error': 'User not found'}), 404
+        
+        # Return sanitized user data (exclude sensitive fields)
+        profile_data = {
+            'id': user['id'],
+            'username': user['username'],
+            'email': user['email'],
+            'role': user['role'],
+            'profile_data': user.get('profile_data', {}),
+            'is_active': user.get('is_active', False),
+            'created_at': user.get('created_at'),
+            'last_login': user.get('last_login')
+        }
+        
+        return jsonify({'profile': profile_data}), 200
+        
+    except Exception as e:
+        error_message = _sanitize_error_message(e)
+        return jsonify({'error': error_message}), 500
+
+@user_bp.route('/profile', methods=['PUT'])
+@require_auth
+@validate_json_input(ProfileUpdateSchema)
+def update_profile():
+    """
+    Update user profile with proper authorization checks
+    """
+    try:
+        _update_session_activity()
+        
+        data = request.validated_data
+        user_id = session['user_id']
+        user_role = session['role']
+        
+        # Check for admin-only fields
+        admin_only_fields = ['role', 'is_active']
+        has_admin_fields = any(field in data for field in admin_only_fields)
+        
+        if has_admin_fields and user_role != 'admin':
+            security_logger.warning(f"Non-admin user {user_id} attempted to modify admin-only fields")
+            return jsonify({'error': 'Insufficient privileges to modify these fields'}), 403
+        
+        # Prepare update data
+        update_data = {}
+        
+        # Always allow profile_data updates
+        if 'profile_data' in data:
+            # Validate profile data content
+            profile_data = data['profile_data']
+            if not isinstance(profile_data, dict):
+                return jsonify({'error': 'Profile data must be a dictionary'}), 400
+            
+            # Sanitize profile data keys and values
+            sanitized_profile = {}
+            for key, value in profile_data.items():
+                if isinstance(key, str) and len(key) <= 50 and isinstance(value, (str, int, float, bool)):
+                    if isinstance(value, str) and len(value) <= 500:
+                        sanitized_profile[key] = value
+                    elif not isinstance(value, str):
+                        sanitized_profile[key] = value
+            
+            update_data['profile_data'] = sanitized_profile
+        
+        # Admin-only field updates
+        if user_role == 'admin':
+            if 'role' in data:
+                update_data['role'] = data['role']
+            if 'is_active' in data:
+                update_data['is_active'] = data['is_active']
+        
+        # Update user in database
+        db_manager = get_db_manager()
+        success = db_manager.update_user(user_id, update_data)
+        
+        if not success:
+            return jsonify({'error': 'Failed to update profile'}), 500
+        
+        # Update session if role changed
+        if 'role' in update_data:
+            session['role'] = update_data['role']
+        
+        security_logger.info(f"Profile updated for user {user_id} by user {session['user_id']}")
+        
+        return jsonify({'message': 'Profile updated successfully'}), 200
+        
+    except Exception as e:
+        error_message = _sanitize_error_message(e)
+        return jsonify({'error': error_message}), 500
+
+@user_bp.route('/users', methods=['GET'])
+@require_admin
+def list_users():
+    """
+    List all users (admin only) with secure data filtering
+    """
+    try:
+        _update_session_activity()
+        
+        db_manager = get_db_manager()
+        users = db_manager.get_all_users()
+        
+        # Filter sensitive data
+        safe_users = []
+        for user in users:
+            safe_user = {
+                'id': user['id'],
+                'username': user['username'],
+                'email': user['email'],
+                'role': user['role'],
+                'is_active': user.get('is_active', False),
+                'created_at': user.get('created_at'),
+                'last_login': user.get('last_login')
+            }
+            safe_users.append(safe_user)
+        
+        return jsonify({'users': safe_users}), 200
+        
+    except Exception as e:
+        error_message = _sanitize_error_message(e)
+        return jsonify({'error': error_message}), 500
+
+@user_bp.route('/users/<int:user_id>', methods=['DELETE'])
+@require_admin
+def delete_user(user_id: int):
+    """
+    Delete user (admin only) with proper authorization
+    """
+    try:
+        _update_session_activity()
+        
+        # Prevent admin from deleting themselves
+        if user_id == session['user_id']:
+            return jsonify({'error': 'Cannot delete your own account'}), 400
+        
+        db_manager = get_db_manager()
+        
+        # Check if user exists
+        user = db_manager.get_user_by_id(user_id)
+        if not user:
+            return jsonify({'error': 'User not found'}), 404
+        
+        # Delete user
+        success = db_manager.delete_user(user_id)
+        if not success:
+            return jsonify({'error': 'Failed to delete user'}), 500
+        
+        security_logger.info(f"User {user_id} deleted by admin {session['user_id']}")
+        
+        return jsonify({'message': 'User deleted successfully'}), 200
+        
+    except Exception as e:
+        error_message = _sanitize_error_message(e)
+        return jsonify({'error': error_message}), 500
+
+# ============================================================================
+# SESSION VALIDATION ENDPOINT
+# ============================================================================
+
+@user_bp.route('/validate-session', methods=['GET'])
+@require_auth
+def validate_session():
+    """
+    Validate current session and return user info
+    """
+    try:
+        _update_session_activity()
+        
         return jsonify({
-            'message': 'Admin endpoint - user listing would be implemented here',
-            'note': 'This endpoint requires proper implementation in database manager'
+            'valid': True,
+            'user': {
+                'id': session['user_id'],
+                'username': session['username'],
+                'role': session['role']
+            }
         }), 200
         
     except Exception as e:
         error_message = _sanitize_error_message(e)
         return jsonify({'error': error_message}), 500
-
-# ============================================================================
-# ERROR HANDLERS
-# ============================================================================
-
-@user_bp.errorhandler(429)
-def rate_limit_handler(e):
-    """Handle rate limit exceeded errors"""
-    return jsonify({
-        'error': 'Rate limit exceeded',
-        'message': 'Too many requests. Please try again later.'
-    }), 429
-
-@user_bp.errorhandler(ValidationError)
-def validation_error_handler(e):
-    """Handle validation errors"""
-    logger.info(f"Validation error: {e.messages}")
-    return jsonify({
-        'error': 'Validation failed',
-        'details': e.messages
-    }), 400
-
-# ============================================================================
-# SECURITY MIDDLEWARE SETUP
-# ============================================================================
-
-@user_bp.before_request
-def security_headers():
-    """Add security headers to all responses"""
-    pass  # Headers will be added in after_request
-
-@user_bp.after_request
-def add_security_headers(response):
-    """Add comprehensive security headers"""
-    security_headers = {
-        'X-Content-Type-Options': 'nosniff',
-        'X-Frame-Options': 'DENY',
-        'X-XSS-Protection': '1; mode=block',
-        'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
-        'Content-Security-Policy': "default-src 'self'",
-        'Referrer-Policy': 'strict-origin-when-cross-origin'
-    }
-    
-    for header, value in security_headers.items():
-        response.headers[header] = value
-    
-    return response
