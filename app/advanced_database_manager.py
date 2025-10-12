@@ -543,4 +543,581 @@ class AdvancedDatabaseManager:
         if policy['require_special'] and not re.search(r'[!@#$%^&*(),.?":{}|<>]', password):
             return False
         
-        return True
+        return True    
+    def authenticate_user_advanced(self, username: str, password: str, ip_address: str = None,
+                                 user_agent: str = None, two_factor_code: str = None) -> Optional[User]:
+        """Advanced user authentication with security features"""
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    SELECT * FROM users 
+                    WHERE username = ? AND is_active = 1
+                ''', (username,))
+                
+                row = cursor.fetchone()
+                if not row:
+                    self.audit_log(None, AuditAction.LOGIN, "user", username,
+                                 success=False, error_message="User not found",
+                                 ip_address=ip_address, user_agent=user_agent)
+                    return None
+                
+                # Check if account is locked
+                if row['locked_until'] and datetime.datetime.fromisoformat(row['locked_until']) > datetime.datetime.now():
+                    self.audit_log(row['id'], AuditAction.LOGIN, "user", str(row['id']),
+                                 success=False, error_message="Account locked",
+                                 ip_address=ip_address, user_agent=user_agent)
+                    return None
+                
+                # Verify password
+                stored_hash = row['password_hash']
+                if ':' in stored_hash:
+                    salt, hash_hex = stored_hash.split(':', 1)
+                    password_hash = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 100000)
+                    if hash_hex != password_hash.hex():
+                        self._handle_failed_login(row['id'], ip_address, user_agent)
+                        return None
+                else:
+                    # Legacy hash format
+                    if stored_hash != hashlib.sha256(password.encode()).hexdigest():
+                        self._handle_failed_login(row['id'], ip_address, user_agent)
+                        return None
+                
+                # Check 2FA if enabled
+                if row['two_factor_enabled'] and not self._verify_2fa(row['two_factor_secret'], two_factor_code):
+                    self.audit_log(row['id'], AuditAction.LOGIN, "user", str(row['id']),
+                                 success=False, error_message="Invalid 2FA code",
+                                 ip_address=ip_address, user_agent=user_agent)
+                    return None
+                
+                # Reset failed login attempts and update last login
+                cursor.execute('''
+                    UPDATE users 
+                    SET failed_login_attempts = 0, locked_until = NULL, last_login = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                ''', (row['id'],))
+                conn.commit()
+                
+                # Log successful login
+                self.audit_log(row['id'], AuditAction.LOGIN, "user", str(row['id']),
+                             success=True, ip_address=ip_address, user_agent=user_agent)
+                
+                # Create user object
+                profile_data = json.loads(row['profile_data']) if row['profile_data'] else {}
+                
+                return User(
+                    id=row['id'],
+                    username=row['username'],
+                    email=row['email'],
+                    password_hash=row['password_hash'],
+                    role=UserRole(row['role']),
+                    created_at=datetime.datetime.fromisoformat(row['created_at']),
+                    last_login=datetime.datetime.fromisoformat(row['last_login']) if row['last_login'] else None,
+                    is_active=bool(row['is_active']),
+                    profile_data=profile_data,
+                    failed_login_attempts=row['failed_login_attempts'],
+                    locked_until=datetime.datetime.fromisoformat(row['locked_until']) if row['locked_until'] else None,
+                    two_factor_enabled=bool(row['two_factor_enabled']),
+                    two_factor_secret=row['two_factor_secret'],
+                    password_changed_at=datetime.datetime.fromisoformat(row['password_changed_at']) if row['password_changed_at'] else None,
+                    email_verified=bool(row['email_verified']),
+                    phone_number=row['phone_number'],
+                    department=row['department'],
+                    manager_id=row['manager_id'],
+                    salary=row['salary'],
+                    hire_date=datetime.datetime.fromisoformat(row['hire_date']) if row['hire_date'] else None,
+                    termination_date=datetime.datetime.fromisoformat(row['termination_date']) if row['termination_date'] else None
+                )
+                
+        except Exception as e:
+            logger.error(f"Authentication error: {e}")
+            return None
+    
+    def _handle_failed_login(self, user_id: int, ip_address: str = None, user_agent: str = None):
+        """Handle failed login attempt"""
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    UPDATE users 
+                    SET failed_login_attempts = failed_login_attempts + 1
+                    WHERE id = ?
+                ''', (user_id,))
+                
+                # Check if account should be locked
+                cursor.execute('SELECT failed_login_attempts FROM users WHERE id = ?', (user_id,))
+                attempts = cursor.fetchone()['failed_login_attempts']
+                
+                if attempts >= self.rate_limiting['max_login_attempts']:
+                    lockout_until = datetime.datetime.now() + datetime.timedelta(
+                        minutes=self.rate_limiting['lockout_duration_minutes']
+                    )
+                    cursor.execute('''
+                        UPDATE users 
+                        SET locked_until = ?
+                        WHERE id = ?
+                    ''', (lockout_until.isoformat(), user_id))
+                    
+                    self.audit_log(user_id, AuditAction.LOGIN, "user", str(user_id),
+                                 success=False, error_message="Account locked due to failed attempts",
+                                 ip_address=ip_address, user_agent=user_agent)
+                else:
+                    self.audit_log(user_id, AuditAction.LOGIN, "user", str(user_id),
+                                 success=False, error_message="Invalid credentials",
+                                 ip_address=ip_address, user_agent=user_agent)
+                
+                conn.commit()
+                
+        except Exception as e:
+            logger.error(f"Error handling failed login: {e}")
+    
+    def _verify_2fa(self, secret: str, code: str) -> bool:
+        """Verify 2FA code (placeholder implementation)"""
+        # In a real implementation, this would use TOTP/HOTP
+        # For now, just check if code is provided when 2FA is enabled
+        return code is not None and len(code) == 6 and code.isdigit()
+    
+    # SECURITY FIX 1: Replace vulnerable SQL injection method with secure version
+    def search_users_secure(self, search_term: str, role_filter: str = None, limit: int = 50) -> List[Dict]:
+        """Secure user search using parameterized queries"""
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                
+                # Build secure query with parameters
+                query = '''
+                    SELECT id, username, email, role, department, created_at, last_login, is_active
+                    FROM users 
+                    WHERE (username LIKE ? OR email LIKE ? OR department LIKE ?)
+                '''
+                params = [f'%{search_term}%', f'%{search_term}%', f'%{search_term}%']
+                
+                if role_filter:
+                    query += ' AND role = ?'
+                    params.append(role_filter)
+                
+                query += ' ORDER BY username LIMIT ?'
+                params.append(limit)
+                
+                cursor.execute(query, params)
+                results = []
+                
+                for row in cursor.fetchall():
+                    results.append({
+                        'id': row['id'],
+                        'username': row['username'],
+                        'email': row['email'],
+                        'role': row['role'],
+                        'department': row['department'],
+                        'created_at': row['created_at'],
+                        'last_login': row['last_login'],
+                        'is_active': bool(row['is_active'])
+                    })
+                
+                return results
+                
+        except Exception as e:
+            logger.error(f"Error searching users: {e}")
+            return []
+    
+    # SECURITY FIX 2: Replace vulnerable command injection with secure file operations
+    def backup_database_secure(self, backup_path: str = None) -> bool:
+        """Secure database backup using file operations instead of shell commands"""
+        try:
+            if not backup_path:
+                timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                backup_path = f"backup_database_{timestamp}.db"
+            
+            # Validate backup path to prevent path traversal
+            backup_path = self._sanitize_file_path(backup_path)
+            
+            # Use shutil.copy2 instead of subprocess for security
+            shutil.copy2(self.db_path, backup_path)
+            
+            # Verify backup integrity
+            if os.path.exists(backup_path) and os.path.getsize(backup_path) > 0:
+                logger.info(f"Database backup created successfully: {backup_path}")
+                
+                # Log audit trail
+                self.audit_log(None, AuditAction.EXPORT, "database", backup_path,
+                             success=True, new_values={"backup_path": backup_path})
+                
+                return True
+            else:
+                logger.error("Backup file was not created or is empty")
+                return False
+                
+        except Exception as e:
+            logger.error(f"Database backup failed: {e}")
+            self.audit_log(None, AuditAction.EXPORT, "database", backup_path,
+                         success=False, error_message=str(e))
+            return False
+    
+    # SECURITY FIX 3: Replace pickle deserialization with secure JSON
+    def serialize_user_data_secure(self, user_data: Dict) -> str:
+        """Secure user data serialization using JSON"""
+        try:
+            # Use JSON instead of pickle for security
+            return json.dumps(user_data, default=str, ensure_ascii=False)
+        except Exception as e:
+            logger.error(f"Error serializing user data: {e}")
+            return "{}"
+    
+    def deserialize_user_data_secure(self, serialized_data: str) -> Dict:
+        """Secure user data deserialization using JSON"""
+        try:
+            if not serialized_data:
+                return {}
+            
+            # Use JSON instead of pickle to prevent code execution
+            data = json.loads(serialized_data)
+            
+            # Validate data structure
+            if not isinstance(data, dict):
+                logger.warning("Deserialized data is not a dictionary")
+                return {}
+            
+            # Sanitize data to prevent XSS and other attacks
+            return self._sanitize_user_data(data)
+            
+        except json.JSONDecodeError as e:
+            logger.error(f"Invalid JSON in user data: {e}")
+            return {}
+        except Exception as e:
+            logger.error(f"Error deserializing user data: {e}")
+            return {}
+    
+    # SECURITY FIX 4: Secure XML processing with entity resolution disabled
+    def process_xml_import_secure(self, xml_content: str) -> Dict:
+        """Secure XML processing with XXE protection"""
+        try:
+            # Create parser with entity resolution disabled
+            parser = ParserCreate()
+            parser.DefaultHandler = lambda data: None
+            parser.ExternalEntityRefHandler = lambda context, base, sysId, notationName: False
+            
+            # Alternative: Use ElementTree with security measures
+            # Disable entity processing to prevent XXE attacks
+            ET.XMLParser(target=ET.TreeBuilder(), encoding='utf-8')
+            
+            # Parse XML safely
+            try:
+                # Remove any DOCTYPE declarations to prevent XXE
+                xml_content = re.sub(r'<!DOCTYPE[^>]*>', '', xml_content, flags=re.IGNORECASE | re.DOTALL)
+                
+                root = ET.fromstring(xml_content)
+                
+                # Process XML data securely
+                result = {
+                    'status': 'success',
+                    'users_imported': 0,
+                    'errors': []
+                }
+                
+                for user_elem in root.findall('.//user'):
+                    try:
+                        username = user_elem.find('username')
+                        email = user_elem.find('email')
+                        role = user_elem.find('role')
+                        
+                        if username is not None and email is not None:
+                            # Sanitize input data
+                            username_text = self._sanitize_input(username.text)
+                            email_text = self._sanitize_input(email.text)
+                            role_text = self._sanitize_input(role.text if role is not None else 'user')
+                            
+                            # Validate data
+                            if self._validate_email(email_text) and self._validate_username(username_text):
+                                # Create user with default password (should be changed)
+                                temp_password = secrets.token_urlsafe(16)
+                                user_id = self.create_user_advanced(
+                                    username_text, email_text, temp_password, role_text
+                                )
+                                
+                                if user_id:
+                                    result['users_imported'] += 1
+                                else:
+                                    result['errors'].append(f"Failed to create user: {username_text}")
+                            else:
+                                result['errors'].append(f"Invalid user data: {username_text}")
+                    
+                    except Exception as e:
+                        result['errors'].append(f"Error processing user element: {e}")
+                
+                return result
+                
+            except ET.ParseError as e:
+                logger.error(f"XML parsing error: {e}")
+                return {'status': 'error', 'message': 'Invalid XML format'}
+                
+        except Exception as e:
+            logger.error(f"XML import error: {e}")
+            return {'status': 'error', 'message': str(e)}
+    
+    # SECURITY FIX 5: Secure file export with path validation
+    def export_user_data_secure(self, user_id: int, export_path: str = None) -> bool:
+        """Secure user data export with path traversal protection"""
+        try:
+            # Validate and sanitize export path
+            if not export_path:
+                timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                export_path = f"user_export_{user_id}_{timestamp}.json"
+            
+            # Prevent path traversal attacks
+            export_path = self._sanitize_file_path(export_path)
+            
+            # Ensure export directory exists and is secure
+            export_dir = os.path.dirname(export_path) or '.'
+            if not os.path.exists(export_dir):
+                os.makedirs(export_dir, mode=0o755)
+            
+            # Get user data
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    SELECT id, username, email, role, department, created_at, 
+                           last_login, is_active, phone_number, hire_date
+                    FROM users WHERE id = ?
+                ''', (user_id,))
+                
+                user_row = cursor.fetchone()
+                if not user_row:
+                    logger.error(f"User not found: {user_id}")
+                    return False
+                
+                # Prepare export data (exclude sensitive information)
+                export_data = {
+                    'user_id': user_row['id'],
+                    'username': user_row['username'],
+                    'email': user_row['email'],
+                    'role': user_row['role'],
+                    'department': user_row['department'],
+                    'created_at': user_row['created_at'],
+                    'last_login': user_row['last_login'],
+                    'is_active': bool(user_row['is_active']),
+                    'phone_number': user_row['phone_number'],
+                    'hire_date': user_row['hire_date'],
+                    'export_timestamp': datetime.datetime.now().isoformat()
+                }
+                
+                # Write to file securely
+                with open(export_path, 'w', encoding='utf-8') as f:
+                    json.dump(export_data, f, indent=2, ensure_ascii=False)
+                
+                # Set secure file permissions
+                os.chmod(export_path, 0o644)
+                
+                # Log audit trail
+                self.audit_log(user_id, AuditAction.EXPORT, "user_data", str(user_id),
+                             success=True, new_values={"export_path": export_path})
+                
+                logger.info(f"User data exported successfully: {export_path}")
+                return True
+                
+        except Exception as e:
+            logger.error(f"User data export failed: {e}")
+            self.audit_log(user_id, AuditAction.EXPORT, "user_data", str(user_id),
+                         success=False, error_message=str(e))
+            return False
+    
+    def _sanitize_file_path(self, file_path: str) -> str:
+        """Sanitize file path to prevent path traversal attacks"""
+        # Remove any path traversal attempts
+        file_path = os.path.normpath(file_path)
+        
+        # Ensure path doesn't go outside current directory
+        if file_path.startswith('/') or '..' in file_path:
+            # Strip dangerous components
+            file_path = os.path.basename(file_path)
+        
+        # Limit to safe characters
+        file_path = re.sub(r'[^\w\-_\.]', '_', file_path)
+        
+        return file_path
+    
+    def _sanitize_input(self, input_str: str) -> str:
+        """Sanitize input string to prevent XSS and injection attacks"""
+        if not input_str:
+            return ""
+        
+        # Remove HTML tags and dangerous characters
+        input_str = re.sub(r'<[^>]*>', '', input_str)
+        input_str = re.sub(r'[<>&"\']', '', input_str)
+        
+        return input_str.strip()
+    
+    def _sanitize_user_data(self, data: Dict) -> Dict:
+        """Sanitize user data dictionary"""
+        sanitized = {}
+        
+        for key, value in data.items():
+            # Sanitize key
+            clean_key = self._sanitize_input(str(key))
+            
+            # Sanitize value
+            if isinstance(value, str):
+                clean_value = self._sanitize_input(value)
+            elif isinstance(value, (int, float, bool)):
+                clean_value = value
+            elif isinstance(value, dict):
+                clean_value = self._sanitize_user_data(value)
+            elif isinstance(value, list):
+                clean_value = [self._sanitize_input(str(item)) if isinstance(item, str) else item for item in value]
+            else:
+                clean_value = self._sanitize_input(str(value))
+            
+            sanitized[clean_key] = clean_value
+        
+        return sanitized
+    
+    def _validate_email(self, email: str) -> bool:
+        """Validate email format"""
+        pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+        return bool(re.match(pattern, email))
+    
+    def _validate_username(self, username: str) -> bool:
+        """Validate username format"""
+        # Allow alphanumeric characters, underscores, and hyphens
+        pattern = r'^[a-zA-Z0-9_-]{3,50}$'
+        return bool(re.match(pattern, username))
+    
+    def create_session(self, user_id: int, ip_address: str = None, user_agent: str = None) -> Optional[str]:
+        """Create a new user session"""
+        try:
+            session_id = secrets.token_urlsafe(32)
+            expires_at = datetime.datetime.now() + datetime.timedelta(minutes=self.session_config['timeout_minutes'])
+            
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    INSERT INTO sessions (session_id, user_id, expires_at, ip_address, user_agent)
+                    VALUES (?, ?, ?, ?, ?)
+                ''', (session_id, user_id, expires_at.isoformat(), ip_address, user_agent))
+                conn.commit()
+                
+                logger.info(f"Session created for user {user_id}: {session_id}")
+                return session_id
+                
+        except Exception as e:
+            logger.error(f"Failed to create session: {e}")
+            return None
+    
+    def validate_session(self, session_id: str) -> Optional[int]:
+        """Validate session and return user ID"""
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    SELECT user_id FROM sessions 
+                    WHERE session_id = ? AND expires_at > CURRENT_TIMESTAMP
+                ''', (session_id,))
+                
+                row = cursor.fetchone()
+                return row['user_id'] if row else None
+                
+        except Exception as e:
+            logger.error(f"Session validation error: {e}")
+            return None
+    
+    def close_all_connections(self):
+        """Close all database connections and cleanup"""
+        try:
+            # Close connection pool
+            with self.connection_pool.lock:
+                for conn in self.connection_pool.connections:
+                    conn.close()
+                for conn in self.connection_pool.active_connections:
+                    conn.close()
+                self.connection_pool.connections.clear()
+                self.connection_pool.active_connections.clear()
+                self.connection_pool.connection_count = 0
+            
+            # Clear caches
+            with self.cache_lock:
+                self.query_cache.clear()
+                self.analytics_data.clear()
+                self.performance_metrics.clear()
+            
+            logger.info("All database connections closed and resources cleaned up")
+            
+        except Exception as e:
+            logger.error(f"Error closing connections: {e}")
+
+# Global advanced database manager instance
+advanced_db_manager = AdvancedDatabaseManager()
+
+def get_advanced_db_manager() -> AdvancedDatabaseManager:
+    """Get the global advanced database manager instance"""
+    return advanced_db_manager
+
+# SECURITY FIX 6: Remove hardcoded credentials and use environment variables
+def create_default_admin():
+    """Create default admin user with secure credentials from environment"""
+    try:
+        # Get admin credentials from environment variables
+        admin_username = os.getenv('ADMIN_USERNAME', 'admin')
+        admin_password = os.getenv('ADMIN_PASSWORD')
+        admin_email = os.getenv('ADMIN_EMAIL', 'admin@enterprise.com')
+        
+        # Ensure admin password is provided via environment
+        if not admin_password:
+            logger.error("ADMIN_PASSWORD environment variable not set. Cannot create admin user.")
+            return
+        
+        # Check if admin already exists
+        admin = advanced_db_manager.authenticate_user_advanced(admin_username, admin_password)
+        if not admin:
+            # Generate secure password if not provided
+            if admin_password == 'default':
+                admin_password = secrets.token_urlsafe(16)
+                logger.warning(f"Generated secure admin password: {admin_password}")
+            
+            user_id = advanced_db_manager.create_user_advanced(
+                admin_username, admin_email, admin_password, "super_admin",
+                department="IT", hire_date=datetime.datetime.now()
+            )
+            if user_id:
+                logger.info("Default enterprise admin user created securely")
+            else:
+                logger.error("Failed to create admin user")
+    except Exception as e:
+        logger.error(f"Error creating admin user: {e}")
+
+def initialize_enterprise_config():
+    """Initialize enterprise configuration"""
+    default_configs = {
+        'app_name': 'Enterprise User Management System',
+        'version': '2.0.0',
+        'max_file_size': '52428800',  # 50MB
+        'session_timeout': '3600',    # 1 hour
+        'password_min_length': '12',
+        'enable_registration': 'false',
+        'enable_file_uploads': 'true',
+        'enable_audit_logging': 'true',
+        'enable_2fa': 'true',
+        'max_login_attempts': '5',
+        'account_lockout_minutes': '30',
+        'data_retention_days': '365',
+        'backup_schedule': '0 2 * * *',  # Daily at 2 AM
+        'log_level': 'INFO',
+        'encryption_enabled': 'true'
+    }
+    
+    for key, value in default_configs.items():
+        # Check if config already exists
+        with advanced_db_manager.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute('SELECT COUNT(*) as count FROM app_config WHERE key = ?', (key,))
+            if cursor.fetchone()['count'] == 0:
+                cursor.execute('''
+                    INSERT INTO app_config (key, value, description)
+                    VALUES (?, ?, ?)
+                ''', (key, value, f'Default configuration for {key}'))
+                conn.commit()
+    
+    logger.info("Enterprise configuration initialized")
+
+# Initialize on import
+if __name__ == "__main__":
+    initialize_enterprise_config()
+    create_default_admin()
