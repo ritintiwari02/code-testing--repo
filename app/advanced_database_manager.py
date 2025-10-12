@@ -181,7 +181,7 @@ class QueryBuilder:
         self.query = ""
         self.params = []
         self.joins = []
-        self.conditions = []
+            password_hash = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 310000)
         self.order_by = []
         self.group_by = []
         self.having = []
@@ -386,102 +386,115 @@ class AdvancedDatabaseManager:
                     metadata TEXT DEFAULT '{}',
                     virus_scan_result TEXT,
                     access_count INTEGER DEFAULT 0,
-                    last_accessed TIMESTAMP,
-                    expiry_date TIMESTAMP,
-                    FOREIGN KEY (user_id) REFERENCES users (id)
-                )
-            ''')
+    def search_users_secure(self, query: str, user_role: str = None, limit: int = 100) -> List[Dict[str, Any]]:
+        """Secure user search with parameterized queries"""
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                
+                # Build secure query with parameters
+                base_query = '''
+                    SELECT id, username, email, role, created_at, last_login, is_active, department
+                    FROM users 
+                    WHERE (username LIKE ? OR email LIKE ?)
+                '''
+                params = [f'%{query}%', f'%{query}%']
+                
+                if user_role:
+                    base_query += ' AND role = ?'
+                    params.append(user_role)
+                
+                base_query += ' ORDER BY username LIMIT ?'
+                params.append(limit)
+                
+                cursor.execute(base_query, params)
+                return [dict(row) for row in cursor.fetchall()]
+                
+        except Exception as e:
+            logger.error(f"Error searching users: {e}")
+            return []
             
-            # Advanced analytics
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS analytics (
+    def execute_raw_query_secure(self, query: str, params: tuple = None) -> List[Dict[str, Any]]:
+        """Execute raw SQL query with required parameters"""
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                if not params:
+                    raise ValueError("Parameters are required for raw queries")
+                    
+                cursor.execute(query, params)
+                
+                if query.strip().upper().startswith('SELECT'):
+                    return [dict(row) for row in cursor.fetchall()]
+                else:
+                    conn.commit()
+                    return [{'affected_rows': cursor.rowcount}]
+                    
+        except Exception as e:
+            logger.error(f"Raw query error: {e}")
+            return []
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    metric_name TEXT NOT NULL,
-                    metric_value REAL,
-                    metric_type TEXT DEFAULT 'counter',
-                    dimensions TEXT DEFAULT '{}',
-                    metadata TEXT DEFAULT '{}',
-                    recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    aggregation_period TEXT DEFAULT 'hour',
-                    tags TEXT DEFAULT '[]'
-                )
-            ''')
+    def backup_database_secure(self, backup_path: str) -> bool:
+        """Backup database securely using array arguments"""
+        try:
+            # Validate backup path
+            if not os.path.isabs(backup_path):
+                backup_path = os.path.abspath(backup_path)
+            if not os.path.dirname(backup_path).startswith(os.path.abspath('backups')):
+                raise ValueError("Backup path must be within backups directory")
+                
+            # Use array arguments instead of shell=True
+            result = subprocess.run(
+                ['sqlite3', self.db_path, '.backup', backup_path],
+                capture_output=True, text=True, shell=False
+            )
             
-            # Configuration with versioning
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS app_config (
-                    key TEXT NOT NULL,
-                    value TEXT NOT NULL,
-                    description TEXT,
-                    version INTEGER DEFAULT 1,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_by INTEGER,
-                    is_encrypted BOOLEAN DEFAULT 0,
-                    PRIMARY KEY (key, version),
-                    FOREIGN KEY (updated_by) REFERENCES users (id)
-                )
-            ''')
-            
-            # Data export/import jobs
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS data_jobs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_type TEXT NOT NULL,
-                    status TEXT DEFAULT 'pending',
-                    created_by INTEGER NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    started_at TIMESTAMP,
-                    completed_at TIMESTAMP,
-                    file_path TEXT,
-                    parameters TEXT DEFAULT '{}',
-                    progress INTEGER DEFAULT 0,
-                    total_records INTEGER DEFAULT 0,
-                    processed_records INTEGER DEFAULT 0,
-                    error_message TEXT,
-                    result_data TEXT DEFAULT '{}',
-                    FOREIGN KEY (created_by) REFERENCES users (id)
-                )
-            ''')
-            
-            # Notifications system
-            cursor.execute('''
+            if result.returncode == 0:
+                logger.info(f"Database backed up to {backup_path}")
+                return True
+            else:
+                logger.error(f"Backup failed: {result.stderr}")
+                return False
+                
+        except Exception as e:
+            logger.error(f"Error backing up database: {e}")
+            return False
                 CREATE TABLE IF NOT EXISTS notifications (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    title TEXT NOT NULL,
-                    message TEXT NOT NULL,
-                    notification_type TEXT DEFAULT 'info',
-                    is_read BOOLEAN DEFAULT 0,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    read_at TIMESTAMP,
-                    expires_at TIMESTAMP,
-                    action_url TEXT,
-                    metadata TEXT DEFAULT '{}',
-                    FOREIGN KEY (user_id) REFERENCES users (id)
-                )
-            ''')
+    def deserialize_user_data_secure(self, serialized_data: str) -> Optional[Dict[str, Any]]:
+        """Deserialize user data securely using JSON"""
+        try:
+            # Use JSON instead of pickle for safe deserialization
+            data = json.loads(serialized_data)
+            return data
             
-            # API keys and tokens
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS api_keys (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    key_name TEXT NOT NULL,
-                    api_key TEXT UNIQUE NOT NULL,
-                    api_secret TEXT,
-                    permissions TEXT DEFAULT '[]',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    expires_at TIMESTAMP,
-                    last_used TIMESTAMP,
-                    usage_count INTEGER DEFAULT 0,
-                    is_active BOOLEAN DEFAULT 1,
-                    rate_limit INTEGER DEFAULT 1000,
+        except Exception as e:
+            logger.error(f"Deserialization error: {e}")
+            return None
                     FOREIGN KEY (user_id) REFERENCES users (id)
-                )
-            ''')
+    def process_xml_import_secure(self, xml_data: str) -> bool:
+        """Process XML import securely with XXE prevention"""
+        try:
+            # Create secure parser with XXE prevention
+            parser = ET.XMLParser(resolve_entities=False)
+            root = ET.fromstring(xml_data, parser=parser)
             
-            # System health monitoring
+            for user_elem in root.findall('user'):
+                username = user_elem.find('username').text
+                email = user_elem.find('email').text
+                password = user_elem.find('password').text
+                role = user_elem.find('role').text if user_elem.find('role') is not None else 'user'
+                
+                # Validate data before creating user
+                if not all([username, email, password]):
+                    raise ValueError("Missing required user data")
+                    
+                self.create_user_advanced(username, email, password, role)
+            
+            return True
+            
+        except Exception as e:
+            logger.error(f"XML import error: {e}")
+            return False
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS system_health (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
