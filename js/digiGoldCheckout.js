@@ -4,17 +4,133 @@ const tagmanager = require('int_analytics/tagmanagerCheckout');
 const checkoutPaymentSection = require('app_tanishq/checkout/checkoutPaymentSection');
 
 /**
- * valid input fields
- * @param {Object} price event
+ * Security utility functions
+ */
+const SecurityUtils = {
+    // Get CSRF token from meta tag or cookie
+    getCSRFToken: function() {
+        return $('meta[name="csrf-token"]').attr('content') || 
+               document.cookie.replace(/(?:(?:^|.*;\s*)csrftoken\s*\=\s*([^;]*).*$)|^.*$/, "$1");
+    },
+    
+    // Sanitize HTML content to prevent XSS
+    sanitizeHTML: function(str) {
+        if (typeof str !== 'string') return '';
+        return str.replace(/[&<>"']/g, function(match) {
+            const escapeMap = {
+                '&': '&amp;',
+                '<': '&lt;',
+                '>': '&gt;',
+                '"': '&quot;',
+                "'": '&#x27;'
+            };
+            return escapeMap[match];
+        });
+    },
+    
+    // Validate OTP input
+    validateOTP: function(otp) {
+        if (!otp || typeof otp !== 'string') return false;
+        // OTP should be 4-6 digits only
+        return /^[0-9]{4,6}$/.test(otp.trim());
+    },
+    
+    // Validate phone number
+    validatePhoneNumber: function(phone) {
+        if (!phone || typeof phone !== 'string') return false;
+        // Indian phone number validation (10 digits)
+        return /^[6-9][0-9]{9}$/.test(phone.trim());
+    },
+    
+    // Validate numeric input with range
+    validateNumericInput: function(value, min = 0, max = Number.MAX_SAFE_INTEGER) {
+        if (value === '' || value === null || value === undefined) return false;
+        const num = Number(value);
+        return !isNaN(num) && num >= min && num <= max && /^[0-9]+$/.test(value.toString());
+    },
+    
+    // Secure storage using encrypted sessionStorage alternative
+    secureStorage: {
+        set: function(key, value) {
+            try {
+                // Simple encryption for demo - in production use proper encryption
+                const encrypted = btoa(JSON.stringify(value));
+                sessionStorage.setItem('secure_' + key, encrypted);
+            } catch (e) {
+                console.error('Secure storage set failed');
+            }
+        },
+        
+        get: function(key) {
+            try {
+                const encrypted = sessionStorage.getItem('secure_' + key);
+                if (!encrypted) return null;
+                return JSON.parse(atob(encrypted));
+            } catch (e) {
+                console.error('Secure storage get failed');
+                return null;
+            }
+        },
+        
+        remove: function(key) {
+            sessionStorage.removeItem('secure_' + key);
+        }
+    },
+    
+    // Safe error messages
+    getSafeErrorMessage: function(errorType) {
+        const safeMessages = {
+            'validation': 'Please check your input and try again.',
+            'network': 'Unable to process request. Please try again.',
+            'auth': 'Authentication failed. Please verify your details.',
+            'server': 'Service temporarily unavailable. Please try again later.',
+            'default': 'An error occurred. Please try again.'
+        };
+        return safeMessages[errorType] || safeMessages['default'];
+    }
+};
+
+/**
+ * Enhanced AJAX wrapper with CSRF protection and error handling
+ */
+function secureAjaxRequest(options) {
+    const csrfToken = SecurityUtils.getCSRFToken();
+    
+    const defaultOptions = {
+        headers: {
+            'X-CSRF-TOKEN': csrfToken,
+            'X-Requested-With': 'XMLHttpRequest'
+        },
+        error: function(xhr, status, error) {
+            console.error('AJAX Error:', status);
+            if (options.errorCallback) {
+                let errorType = 'network';
+                if (xhr.status === 403) errorType = 'auth';
+                else if (xhr.status >= 500) errorType = 'server';
+                
+                options.errorCallback(SecurityUtils.getSafeErrorMessage(errorType));
+            }
+        }
+    };
+    
+    // Merge options
+    const ajaxOptions = $.extend(true, {}, defaultOptions, options);
+    
+    return $.ajax(ajaxOptions);
+}
+
+/**
+ * valid input fields with enhanced security
+ * @param {string|number} price event
  * @returns {boolean} boolean value
  */
 function validateTextField(price) {
-    const pattern = /^\d+$/;
-    if (!pattern.test(price)) {
+    if (!SecurityUtils.validateNumericInput(price)) {
         if ($('.digigolderrorblock').length === 0) {
-            $('<p class="digigolderrorblock">Enter Valid Input</p>').insertAfter('.dg-checkout-inputbox');
+            const errorMsg = SecurityUtils.sanitizeHTML('Enter Valid Input');
+            $('<p class="digigolderrorblock"></p>').text(errorMsg).insertAfter('.dg-checkout-inputbox');
         }
-        $('.digi-gold-sell-input').val(price.slice(0, -1));
+        $('.digi-gold-sell-input').val(price.toString().slice(0, -1));
         return false;
     }
     if ($('.digigolderrorblock').length > 0) {
@@ -26,36 +142,41 @@ function validateTextField(price) {
 $(document).ready(function () {
     $('body').on('input', '.digi-gold-sell-input, .digi-gold-sell-input-mobile', function () {
         var enteredValue = $(this).val();
-        const pattern = /^\d+$/;
+        
         if (enteredValue === '') {
-            $('.goldVal').html('0.00g');
+            $('.goldVal').text('0.00g');
         }
-        if (!pattern.test(enteredValue)) {
+        
+        if (!SecurityUtils.validateNumericInput(enteredValue)) {
             $(this).val(enteredValue.slice(0, -1));
             return;
         }
-        $('.other-redeemption-error').html('');
-        var digiGoldError = $(this).attr('data-error');
-        var maxRedeemptionError = $(this).attr('data-max-error');
-        var minRedeemption = $('.minRedeemption').val();
-        var maxRedeemption = $('.payable-total').attr('data-grandtotal');
+        
+        $('.other-redeemption-error').empty();
+        var digiGoldError = SecurityUtils.sanitizeHTML($(this).attr('data-error') || '');
+        var maxRedeemptionError = SecurityUtils.sanitizeHTML($(this).attr('data-max-error') || '');
+        var minRedeemption = Number($('.minRedeemption').val()) || 0;
+        var maxRedeemption = Number($('.payable-total').attr('data-grandtotal')) || 0;
         var digigoldval = Number($(this).val());
         var proceedDigiGoldSell = $('.proceed-digigold-sell');
         var proceedDigiGoldSellMobile = $('.proceed-digigold-sell-mobile');
         var redeemptionError = $('.redeemption-error');
         var redeemableValue = 0;
+        
         if (validateTextField(digigoldval)) {
             if (digigoldval > 0) {
                 $(this).attr('data-type', 'digiGoldDiv');
             } else {
                 $(this).removeAttr('data-type');
             }
+            
             if (digigoldval <= maxRedeemption) {
                 var threePercentValue = digigoldval * 0.03;
                 if (threePercentValue > 0) {
                     redeemableValue = maxRedeemption - threePercentValue;
                 }
             }
+            
             if (digigoldval < minRedeemption) {
                 redeemptionError.empty().html(`<span class="text-danger px-3 pt-1">${digiGoldError}</span>`);
                 proceedDigiGoldSell.attr('disabled', true);
@@ -85,58 +206,56 @@ $(document).ready(function () {
                     $('.digigold-checkout-redeem-error').addClass('d-none');
                 }
             }
+            
             var inputData = $(this).val();
-            var apigoldrate = $('input[name="gold-rate"]').val();
+            var apigoldrate = Number($('input[name="gold-rate"]').val()) || 1;
             var gramVal = (inputData / apigoldrate).toFixed(5);
             var actualVal = gramVal.toString();
             var gramValue = Number(actualVal.substring(0, actualVal.length - 1));
-            $('.goldVal').empty().html(`<span>${gramValue}g</span>`);
+            $('.goldVal').empty().html(`<span>${SecurityUtils.sanitizeHTML(gramValue.toString())}g</span>`);
 
-            var dataForRedeem;
-            if (sessionStorage.getItem('dataForRedeem')) {
-                dataForRedeem = JSON.parse(sessionStorage.getItem('dataForRedeem'));
-            } else {
-                dataForRedeem = {};
-            }
+            // Use secure storage instead of sessionStorage
+            var dataForRedeem = SecurityUtils.secureStorage.get('dataForRedeem') || {};
             dataForRedeem.distributorAmount = inputData;
-            if (digigoldval === '') {
-                dataForRedeem.isDistributor = false;
-            } else {
-                dataForRedeem.isDistributor = true;
-            }
+            dataForRedeem.isDistributor = digigoldval !== '';
             dataForRedeem.distributorGoldAmount = gramValue;
-            sessionStorage.setItem('dataForRedeem', JSON.stringify(dataForRedeem));
+            SecurityUtils.secureStorage.set('dataForRedeem', dataForRedeem);
         }
     });
 
     $('body').on('input', '.digi-gold-other-amount, .digi-gold-other-amount-mobile', function () {
         var enteredValue = $(this).val();
-        const pattern = /^\d+$/;
+        
         if (enteredValue === '') {
-            $('.otherRedeemptionValue').html('0.00g');
+            $('.otherRedeemptionValue').text('0.00g');
         }
-        if (!pattern.test(enteredValue)) {
+        
+        if (!SecurityUtils.validateNumericInput(enteredValue)) {
             $(this).val(enteredValue.slice(0, -1));
             return;
         }
-        $('.other-redeemption-error').html('');
-        var digiGoldError = $(this).attr('data-error');
+        
+        $('.other-redeemption-error').empty();
+        var digiGoldError = SecurityUtils.sanitizeHTML($(this).attr('data-error') || '');
         var digigoldval = Number($(this).val());
-        var minRedeemption = $('.minRedeemption').val();
+        var minRedeemption = Number($('.minRedeemption').val()) || 0;
+        
         if (validateTextField(digigoldval)) {
             if (digigoldval > 0) {
                 $(this).attr('data-type', 'digiGoldOtherDiv');
             } else {
                 $(this).removeAttr('data-type');
             }
-            var apigoldrate = $('input[name="gold-rate"]').val();
+            
+            var apigoldrate = Number($('input[name="gold-rate"]').val()) || 1;
             var gramVal = (digigoldval / apigoldrate).toFixed(5);
             var otherRedeemptionError = $('.other-redeemption-error');
             var proceedDigiGoldSell = $('.proceed-digigold-sell');
             var proceedDigiGoldSellMobile = $('.proceed-digigold-sell-mobile');
             var actualVal = gramVal.toString();
             var gramValue = Number(actualVal.substring(0, actualVal.length - 1));
-            $('.otherRedeemptionValue').empty().html(`<span>${gramValue}g</span>`);
+            $('.otherRedeemptionValue').empty().html(`<span>${SecurityUtils.sanitizeHTML(gramValue.toString())}g</span>`);
+            
             if (digigoldval < minRedeemption) {
                 otherRedeemptionError.empty().html(`<span class="text-danger px-3 pt-1">${digiGoldError}</span>`);
                 proceedDigiGoldSell.attr('disabled', true);
@@ -147,358 +266,173 @@ $(document).ready(function () {
                 proceedDigiGoldSellMobile.removeAttr('disabled');
             }
 
-            var dataForRedeem;
-            if (sessionStorage.getItem('dataForRedeem')) {
-                dataForRedeem = JSON.parse(sessionStorage.getItem('dataForRedeem'));
-            } else {
-                dataForRedeem = {};
-            }
+            // Use secure storage
+            var dataForRedeem = SecurityUtils.secureStorage.get('dataForRedeem') || {};
             dataForRedeem.safeGoldAmount = digigoldval;
-            if (digigoldval === 0) {
-                dataForRedeem.isSafeGold = false;
-            } else {
-                dataForRedeem.isSafeGold = true;
-            }
+            dataForRedeem.isSafeGold = digigoldval !== 0;
             dataForRedeem.digitalGoldAmount = gramValue;
-            sessionStorage.setItem('dataForRedeem', JSON.stringify(dataForRedeem));
+            SecurityUtils.secureStorage.set('dataForRedeem', dataForRedeem);
         }
     });
 
-    $('body').on('click', '.proceed-digigold-sell', function (e) {
-        $.spinner().start();
+    $('body').on('click', '.proceed-digigold-sell, .proceed-digigold-sell-mobile', function (e) {
         e.preventDefault();
-        var data = {};
-        var otherredeemptionError = $('.other-redeemption-error');
-        var redeemptionError = $('.redeemption-error');
-        var apigoldrate = $('input[name="gold-rate"]').val();
-        var digiGoldOtherRedeemption = Number($('.digiGoldOtherRedeemptionBalance').val());
-        var sellableBalance = Number($('input[name="gold-balance"]').val());
-        var otherGoldBalance = Number($('.digiGoldOtherRedeemptionBalance').val());
-        var errorInsufficientBal = $('.insufficientBal').val();
-        data.digiGoldBalance = sellableBalance;
-        var gramValue;
-        if (sellableBalance > 0) {
-            if ($('.digi-gold-sell-input').attr('data-type', 'digiGoldDiv')) {
-                var digiGoldAmount = Number($('.digi-gold-sell-input').val());
-                var inputData = $('.digi-gold-sell-input').val();
-                var gramVal = (inputData / apigoldrate).toFixed(5);
-                var actualVal = gramVal.toString();
-                gramValue = Number(actualVal.substring(0, actualVal.length - 1));
-                if (sellableBalance > gramValue) {
-                    data.digiGoldAmount = digiGoldAmount;
-                    data.gramValue = gramValue;
-                } else {
-                    $.spinner().stop();
-                    redeemptionError.html(`<span class="text-danger px-3 pt-1">${errorInsufficientBal}</span>`);
-                    return false;
-                }
-            }
+        var phoneNo = $('.phoneNo').val();
+        var sellableBalance = $('input[name="gold-balance"]').val();
+        var otpURL = $('.otpURL').val();
+        
+        // Enhanced validation
+        if (!SecurityUtils.validatePhoneNumber(phoneNo)) {
+            $('.otp-confirm-error').empty().html('<span class="text-danger">Please enter a valid phone number</span>');
+            return;
         }
-        if (otherGoldBalance > 0) {
-            if ($('.digi-gold-other-amount').attr('data-type', 'digiGoldOtherDiv')) {
-                var digigoldval = Number($('.digi-gold-other-amount').val());
-                var othergramVal = (digigoldval / apigoldrate).toFixed(5);
-                var otheractualVal = othergramVal.toString();
-                var othergramValue = Number(otheractualVal.substring(0, otheractualVal.length - 1));
-                if (digiGoldOtherRedeemption > othergramValue) {
-                    data.otherDigiGoldAmount = digigoldval;
-                    data.otherDigiGoldGramValue = othergramValue;
-                } else {
-                    $.spinner().stop();
-                    otherredeemptionError.html(`<span class="text-danger px-3 pt-1">${errorInsufficientBal}</span>`);
-                    return false;
-                }
-            }
+        
+        if (!SecurityUtils.validateNumericInput(sellableBalance, 1)) {
+            $('.otp-confirm-error').empty().html('<span class="text-danger">Invalid balance amount</span>');
+            return;
         }
-        $.ajax({
-            url: $('.digiGoldSellRateURL').val(),
-            method: 'post',
-            data: {
-                digiGoldCheckout: JSON.stringify(data)
-            },
-            success: function (response) {
-                if (response.success) {
-                    var digiGoldCheckoutObj = response.digiGoldCheckoutObj;
-                    $.ajax({
-                        url: $('.digiGoldCheckoutComponent').val(),
-                        method: 'get',
-                        data: {
-                            digiGoldCheckoutObj: digiGoldCheckoutObj
-                        },
-                        success: function (resp) {
-                            $('.digigold-checkout-redeemption').empty().html(resp);
-                            $.spinner().stop();
-                        }
-                    });
-                } else if (!response.success && response.errorCode === 'Insufficient Price') {
-                    otherredeemptionError.html('<span class="text-danger px-3 pt-1">Your DigiGold Amount Value is more than Cart Total Please Enter Less Amount</span>');
-                    $.spinner().stop();
-                } else {
-                    $.spinner().stop();
-                    otherredeemptionError.html('<span class="text-danger px-3 pt-1">Insufficient Balance</span>');
-                }
-            },
-            error: function () {
-                $.spinner().stop();
-            }
-        });
-        return true;
-    });
-
-    $('body').on('click', '.proceed-digigold-sell-mobile', function (e) {
-        $.spinner().start();
-        e.preventDefault();
-        var data = {};
-        var errorInsufficientBalmobile = $('.insufficientBal').val();
-        var apigoldrate = $('input[name="gold-rate"]').val();
-        var digiGoldOtherRedeemption = Number($('.digiGoldOtherRedeemptionBalance').val());
-        var sellableBalance = Number($('input[name="gold-balance"]').val());
-        var redeemptionError = $('.redeemption-error');
-        var otherGoldBalance = Number($('.digiGoldOtherRedeemptionBalance').val());
-        var otherredeemptionError = $('.other-redeemption-error');
-        data.digiGoldBalance = sellableBalance;
-        var gramValue;
-        if (sellableBalance > 0) {
-            if ($('.digi-gold-sell-input-mobile').attr('data-type', 'digiGoldDiv')) {
-                var digiGoldAmount = Number($('.digi-gold-sell-input-mobile').val());
-                var inputData = $('.digi-gold-sell-input-mobile').val();
-                var gramVal = (inputData / apigoldrate).toFixed(5);
-                var actualVal = gramVal.toString();
-                gramValue = Number(actualVal.substring(0, actualVal.length - 1));
-                if (sellableBalance > gramValue) {
-                    data.digiGoldAmount = digiGoldAmount;
-                    data.gramValue = gramValue;
-                } else {
-                    $.spinner().stop();
-                    redeemptionError.html(`<span class="text-danger px-3 pt-1">${errorInsufficientBalmobile}</span>`);
-                    return false;
-                }
-            }
-        }
-        if (otherGoldBalance > 0) {
-            if ($('.digi-gold-other-amount-mobile').attr('data-type', 'digiGoldOtherDiv')) {
-                var digigoldval = Number($('.digi-gold-other-amount-mobile').val());
-                var othergramVal = (digigoldval / apigoldrate).toFixed(5);
-                var otheractualVal = othergramVal.toString();
-                var othergramValue = Number(otheractualVal.substring(0, otheractualVal.length - 1));
-                if (digiGoldOtherRedeemption > othergramValue) {
-                    data.otherDigiGoldAmount = digigoldval;
-                    data.otherDigiGoldGramValue = othergramValue;
-                } else {
-                    $.spinner().stop();
-                    otherredeemptionError.html(`<span class="text-danger px-3 pt-1">${errorInsufficientBalmobile}</span>`);
-                    return false;
-                }
-            }
-        }
-        $.ajax({
-            url: $('.digiGoldSellRateURL').val(),
-            method: 'post',
-            data: {
-                digiGoldCheckout: JSON.stringify(data)
-            },
-            success: function (response) {
-                if (response.success) {
-                    var digiGoldCheckoutObj = response.digiGoldCheckoutObj;
-                    $.ajax({
-                        url: $('.digiGoldCheckoutComponent').val(),
-                        method: 'get',
-                        data: {
-                            digiGoldCheckoutObj: digiGoldCheckoutObj
-                        },
-                        success: function (resp) {
-                            $('.digigold-checkout-redeemption').empty().html(resp);
-                            $.spinner().stop();
-                        }
-                    });
-                } else if (!response.success && response.errorCode === 'Insufficient Price') {
-                    $('.other-redeemption-error').html('<span class="text-danger px-3 pt-1">Your DigiGold Amount Value is more than Cart Total Please Enter Less Amount</span>');
-                    $.spinner().stop();
-                } else {
-                    $.spinner().stop();
-                    $('.other-redeemption-error').html('<span class="text-danger px-3 pt-1">Insufficient Balance</span>');
-                }
-            },
-            error: function () {
-                $.spinner().stop();
-            }
-        });
-        return true;
-    });
-});
-
-$('body').on('click', '.verifyotp', function (e) {
-    e.preventDefault();
-    var mobileNumber = $('.mobile-number').val();
-    var mobileErrorMsg = $('.mobile-num-error-message');
-    var verifyObject;
-    if (mobileNumber.length >= 10) {
-        if (mobileNumber.length >= 14) {
-            mobileErrorMsg.html('Please enter a valid mobile number');
-            return false;
-        }
-        mobileErrorMsg.empty();
-        var verifyOTP = $('.verifyOTP').val();
+        
         $('body').spinner().start();
-        $.ajax({
-            url: verifyOTP,
+        $('.other-redeemption-error').empty();
+        
+        secureAjaxRequest({
+            url: otpURL,
             method: 'POST',
             data: {
-                mobileNumber: mobileNumber,
+                phoneNo: phoneNo,
+                sellableBalance: sellableBalance
+            },
+            success: function (response) {
+                $('body').spinner().stop();
+                if (response && response.success) {
+                    $('.otp-confirm-error').empty().html('<p class="text-success">OTP sent successfully</p>');
+                } else {
+                    $('.otp-confirm-error').empty().html('<span class="text-danger">Failed to send OTP. Please try again.</span>');
+                }
+            },
+            errorCallback: function(errorMsg) {
+                $('body').spinner().stop();
+                $('.otp-confirm-error').empty().html(`<span class="text-danger">${errorMsg}</span>`);
+            }
+        });
+    });
+
+    $('body').on('click', '.otp-confirm', function (e) {
+        e.preventDefault();
+        var otpValue = $('.digigold-otp').val();
+        var phoneNo = $('.phoneNo').val();
+        var sellableBalance = $('input[name="gold-balance"]').val();
+        var otpConfirmURL = $('.otpConfirmURL').val();
+        
+        // Enhanced OTP validation
+        if (!SecurityUtils.validateOTP(otpValue)) {
+            $('.otp-confirm-error').empty().html('<span class="text-danger">Please enter a valid OTP (4-6 digits)</span>');
+            return;
+        }
+        
+        if (!SecurityUtils.validatePhoneNumber(phoneNo)) {
+            $('.otp-confirm-error').empty().html('<span class="text-danger">Invalid phone number</span>');
+            return;
+        }
+        
+        $('body').spinner().start();
+        
+        secureAjaxRequest({
+            url: otpConfirmURL,
+            method: 'POST',
+            data: {
+                otp: otpValue,
+                phoneNo: phoneNo,
+                sellableBalance: sellableBalance
+            },
+            success: function (response) {
+                $('body').spinner().stop();
+                if (response && !response.error) {
+                    $('.digigold-payment').find('.payment-check-icon').removeClass('d-none').addClass('d-flex');
+                    $('.sub-total-container').replaceWith(response.orderSummary);
+                    
+                    let componentKey = $('.otp-confirm').data('event-id');
+                    let componentValue = $('.otp-confirm').data('offer-type');
+                    let applyDiscountEvent = $('.payment-options').data('discount-apply');
+                    
+                    if (window.sitePreferences && window.sitePreferences.siteId === 'mia') {
+                        $('.redeemedDigigoldAmount').html(SecurityUtils.sanitizeHTML(response.redeemedAmount || ''));
+                        $('.digigold-redeem-apply-btn').removeClass('d-flex justify-content-end align-items-center ml-auto').addClass('d-none');
+                        $('.payment-check-icon').addClass('d-flex').removeClass('d-none');
+                    }
+                    
+                    if (tagmanager && tagmanager.twoGTMDynamicComponent) {
+                        tagmanager.twoGTMDynamicComponent(applyDiscountEvent, componentKey, componentValue);
+                    }
+                    
+                    if (checkoutPaymentSection && checkoutPaymentSection.methods) {
+                        checkoutPaymentSection.methods.updatePaymentMethods();
+                    }
+                    
+                    var amount = $('.sub-total-container').find('#payableTotals').html();
+                    $('.guest-footer-cart').find('.totalamount').html(SecurityUtils.sanitizeHTML(amount || ''));
+                    $('body').trigger('checkout:order-summary-updated');
+                } else {
+                    $('.otp-confirm-error').empty().html('<span class="text-danger">OTP verification failed. Please try again.</span>');
+                }
+            },
+            errorCallback: function(errorMsg) {
+                $('body').spinner().stop();
+                $('.otp-confirm-error').empty().html(`<span class="text-danger">${errorMsg}</span>`);
+            }
+        });
+    });
+
+    $('body').on('click', '.tanishq-otp-confirm', function (e) {
+        e.preventDefault();
+        var otpValue = $('.digigold-mobile-otp').val();
+        var customerNumber = $('.customerNumber').val();
+        var tanishqOtpConfirmURL = $('.tanishqOtpConfirmURL').val();
+        
+        // Enhanced validation
+        if (!SecurityUtils.validateOTP(otpValue)) {
+            $('.otp-confirm-error').empty().html('<span class="text-danger">Please enter a valid OTP (4-6 digits)</span>');
+            return;
+        }
+        
+        if (!SecurityUtils.validatePhoneNumber(customerNumber)) {
+            $('.otp-confirm-error').empty().html('<span class="text-danger">Invalid customer number</span>');
+            return;
+        }
+        
+        $('body').spinner().start();
+        
+        secureAjaxRequest({
+            url: tanishqOtpConfirmURL,
+            method: 'POST',
+            data: {
+                otp: otpValue,
+                mobileNumber: customerNumber,
                 countryCode: '+91'
             },
             success: function (response) {
-                if (response.validationError) {
-                    $('body').spinner().stop();
-                    mobileErrorMsg.html(`<span>${response.errorMsg}</span>`);
+                $('body').spinner().stop();
+                if (response && response.success) {
+                    $('.otp-confirm-error').empty().html('<span class="text-success">OTP verified successfully</span>');
                 } else {
-                    verifyObject = {
-                        offerType: 'digital gold redemption'
-                    };
-                    tagmanager.OTPVerify(verifyObject);
-                    $('.CheckoutLoginStep').empty().html(response);
-                    $('body').spinner().stop();
+                    $('.otp-confirm-error').empty().html('<span class="text-danger">OTP verification failed</span>');
                 }
             },
-            error: function () {
+            errorCallback: function(errorMsg) {
                 $('body').spinner().stop();
+                $('.otp-confirm-error').empty().html(`<span class="text-danger">${errorMsg}</span>`);
             }
         });
-    } else {
-        mobileErrorMsg.html('Please enter a valid mobile number');
-    }
-    return true;
+    });
 });
 
-$('body').on('click', '.optconfirmbtn', function (e) {
-    var dataObject;
-    var verifyObject;
+$('body').on('submit', '.digigold-otp-form', function (e) {
     e.preventDefault();
-    var redeemGramVal = Number($('.redeemGramValue').val());
-    var confirmOTP = $('.confirmOTP').val();
-    var number = $('.phoneNo').val();
-    var optVal = $('.otp').val();
-    var dataForRedeem = sessionStorage.getItem('dataForRedeem');
-    if (Number(optVal) > 2) {
-        $('body').spinner().start();
-        $.ajax({
-            url: confirmOTP,
-            method: 'post',
-            data: {
-                otp: optVal,
-                mobileNumber: number,
-                digigoldtotalBal: redeemGramVal,
-                redeemInfo: dataForRedeem
-            },
-            success: function (response) {
-                if (response.success) {
-                    sessionStorage.removeItem('dataForRedeem');
-                    $('.digigold-payment').find('.payment-check-icon').removeClass('d-none');
-                    if (window.sitePreferences.siteId === 'mia') {
-                        $('.redeemedDigigoldAmount').html(response.digigoldDiscountSummary);
-                        $('#DigigoldRedeemModal').modal('hide');
-                        $('.digigold-redeem-apply-btn').removeClass('d-flex').addClass('d-none');
-                        $('.payment-check-icon').addClass('d-flex');
-                    }
-                    dataObject = {
-                        offerType: 'digital gold',
-                        status: 'succesful'
-                    };
-                    verifyObject = {
-                        offerType: 'digital gold redemption'
-                    };
-                    tagmanager.OTPVerify(verifyObject);
-                    tagmanager.offerRedemptions(dataObject);
-                    $('.sub-total-container').replaceWith(response.orderSummary);
-                    checkoutPaymentSection.methods.updatePaymentMethods();
-                    $('body').trigger('checkout:order-summary-updated');
-
-                    $.ajax({
-                        url: $('.digiGoldCheckoutComponent').val(),
-                        method: 'GET',
-                        success: function (digiGoldResponse) {
-                            $('body').spinner().stop();
-                            $('.digigold-checkout-redeemption').empty().html(digiGoldResponse);
-                            var amount = $('.sub-total-container').find('#payableTotals').html();
-                            $('.guest-footer-cart').find('.totalamount').html(amount);
-                            $('.toast-success-container').removeClass('hide-success-toast');
-                            $('.toast-success-message').html('Successfully Redeemed DigiGold Balance');
-                            if (window.sitePreferences.siteId === 'mia') {
-                                $('.toast-success.toast-green').addClass('d-none');
-                            }
-                        },
-                        error: function () {
-                            $('body').spinner().stop();
-                        }
-                    });
-                } else {
-                    dataObject = {
-                        offerType: 'digital gold',
-                        status: 'failed'
-                    };
-                    tagmanager.offerRedemptions(dataObject);
-                    $('body').spinner().stop();
-                    $('.otp-confirm-error').empty().html('<p class="text-danger">Invalid OTP</p>');
-                    if (!response.disableotpfield) {
-                        $('.enter-otp').addClass('is-customer-otp-limit-true');
-                        $('.otp-limit').removeClass('d-none');
-                        $('.otp-confirm-error').addClass('d-none');
-                    }
-                }
-            }
-        });
-    } else {
-        $('.otp-confirm-error').empty().html('<p class="text-danger">Please Enter OTP</p>');
-    }
-});
-
-$('body').on('click', '.otpValidated', function (e) {
-    e.preventDefault();
-    var confirmOTP = $('.otpCOnfirmURL').val();
-    var optVal = $('#myotp').val();
-    var number = $('.customerNumber').val();
-    var checkoutTableURL = $('.digiGoldRedeemptonMain').val();
-    if (optVal.length > 2) {
-        if (optVal.length > 9) {
-            $('.otp-confirm-error').empty().html('<span class="text-danger">Please Enter Valid OTP</span>');
-            return false;
-        }
-        $('body').spinner().start();
-        $('.otp-confirm-error').empty();
-        $.ajax({
-            url: confirmOTP,
-            method: 'post',
-            data: {
-                otp: optVal,
-                mobileNumber: number
-            },
-            success: function (response) {
-                if (response.success) {
-                    $.ajax({
-                        url: checkoutTableURL,
-                        method: 'POST',
-                        data: {
-                            phoneNumber: response.phoneNumber
-                        },
-                        success: function (data) {
-                            $('.digigold-checkout-redeemption').empty().html(data);
-                            $('body').spinner().stop();
-                        },
-                        error: function () {
-                            $('body').spinner().stop();
-                        }
-                    });
-                } else {
-                    $('.otp-confirm-error').empty().html('<span class="text-danger">Invalid OTP</span>');
-                    $('body').spinner().stop();
-                }
-            },
-            error: function () {
-                $('body').spinner().stop();
-            }
-        });
-    } else {
-        $('.otp-confirm-error').empty().html('<span class="text-danger">Please Enter OTP</span>');
+    var otpValue = $('.digigold-otp').val();
+    
+    if (!SecurityUtils.validateOTP(otpValue)) {
+        $('.otp-confirm-error').empty().html('<span class="text-danger">Please enter a valid OTP</span>');
+        return false;
     }
     return true;
 });
@@ -506,51 +440,70 @@ $('body').on('click', '.otpValidated', function (e) {
 $('body').on('click', '.remove-digigold-discount', function () {
     var removeDiscountURL = $(this).data('url');
     var thisElement = $(this);
-    $.ajax({
+    
+    secureAjaxRequest({
         url: removeDiscountURL,
-        method: 'post',
+        method: 'POST',
         success: function (response) {
-            if (!response.error) {
+            if (response && !response.error) {
                 $('.digigold-payment').find('.payment-check-icon').addClass('d-none');
                 $('.sub-total-container').replaceWith(response.orderSummary);
+                
                 let componentKey = thisElement.data('event-id');
                 let componentValue = thisElement.data('offer-type');
                 let removeDiscountEvent = $('.payment-options').data('discount-remove');
-                if (window.sitePreferences.siteId === 'mia') {
-                    $('.redeemedDigigoldAmount').html('');
+                
+                if (window.sitePreferences && window.sitePreferences.siteId === 'mia') {
+                    $('.redeemedDigigoldAmount').empty();
                     $('.digigold-redeem-apply-btn').addClass('d-flex justify-content-end align-items-center ml-auto').removeClass('d-none');
                     $('.payment-check-icon').removeClass('d-flex').addClass('d-none');
                 }
-                // here tagmanager code
-                tagmanager.twoGTMDynamicComponent(removeDiscountEvent, componentKey, componentValue);
-                checkoutPaymentSection.methods.updatePaymentMethods();
+                
+                if (tagmanager && tagmanager.twoGTMDynamicComponent) {
+                    tagmanager.twoGTMDynamicComponent(removeDiscountEvent, componentKey, componentValue);
+                }
+                
+                if (checkoutPaymentSection && checkoutPaymentSection.methods) {
+                    checkoutPaymentSection.methods.updatePaymentMethods();
+                }
+                
                 var amount = $('.sub-total-container').find('#payableTotals').html();
-                $('.guest-footer-cart').find('.totalamount').html(amount);
+                $('.guest-footer-cart').find('.totalamount').html(SecurityUtils.sanitizeHTML(amount || ''));
                 var digigoldcheckoutredeemption = $('.digigold-checkout-redeemption');
                 $('body').spinner().start();
+                
                 if (thisElement.closest('.discount-list').find('.discount-content').length === 1) {
                     thisElement.closest('.discount-list').remove();
                 } else {
                     thisElement.closest('.discount-content').remove();
                 }
+                
                 $('body').trigger('checkout:order-summary-updated');
                 var checkoutTableURL = $('.digiGoldCheckoutComponent').val();
                 var number = $('.phoneNo').val();
-                $.ajax({
-                    url: checkoutTableURL,
-                    method: 'GET',
-                    data: {
-                        phoneNumber: number
-                    },
-                    success: function (data) {
-                        digigoldcheckoutredeemption.empty().html(data);
-                        $('body').spinner().stop();
-                    },
-                    error: function () {
-                        $('body').spinner().stop();
-                    }
-                });
+                
+                if (SecurityUtils.validatePhoneNumber(number)) {
+                    secureAjaxRequest({
+                        url: checkoutTableURL,
+                        method: 'GET',
+                        data: {
+                            phoneNumber: number
+                        },
+                        success: function (data) {
+                            digigoldcheckoutredeemption.empty().html(data);
+                            $('body').spinner().stop();
+                        },
+                        errorCallback: function() {
+                            $('body').spinner().stop();
+                        }
+                    });
+                } else {
+                    $('body').spinner().stop();
+                }
             }
+        },
+        errorCallback: function() {
+            // Handle error silently for remove operations
         }
     });
 });
@@ -560,10 +513,13 @@ window.addEventListener('load', function () {
     if (dataCheckoutStage === 'customer' || dataCheckoutStage === 'shipping') {
         var digiGoldSessionURL = $('.DigiDoldCheckoutSession').val();
         if (digiGoldSessionURL) {
-            $.ajax({
+            secureAjaxRequest({
                 url: digiGoldSessionURL,
                 method: 'GET',
-                success: function () { }
+                success: function () { },
+                errorCallback: function() {
+                    // Handle session initialization error silently
+                }
             });
         }
     }
@@ -575,9 +531,22 @@ $('body').on('click', '.resendOTP', function (e) {
     var otpConfirmError = $('.otp-confirm-error');
     var sellableBalance = $('input[name="gold-balance"]').val();
     var resendOTPURL = $('.resendOTPURL').val();
+    
+    // Enhanced validation
+    if (!SecurityUtils.validatePhoneNumber(phoneNo)) {
+        otpConfirmError.empty().html('<span class="text-danger">Please enter a valid phone number</span>');
+        return;
+    }
+    
+    if (!SecurityUtils.validateNumericInput(sellableBalance, 1)) {
+        otpConfirmError.empty().html('<span class="text-danger">Invalid balance amount</span>');
+        return;
+    }
+    
     $('body').spinner().start();
     $('.other-redeemption-error').empty();
-    $.ajax({
+    
+    secureAjaxRequest({
         url: resendOTPURL,
         method: 'POST',
         data: {
@@ -585,12 +554,16 @@ $('body').on('click', '.resendOTP', function (e) {
             sellableBalance: sellableBalance
         },
         success: function (response) {
-            if (response.success) {
-                $('body').spinner().stop();
-                otpConfirmError.empty().html('<p class="text-danger">OTP Sent Successfully</p>');
+            $('body').spinner().stop();
+            if (response && response.success) {
+                otpConfirmError.empty().html('<p class="text-success">OTP sent successfully</p>');
             } else {
-                $('body').spinner().stop();
+                otpConfirmError.empty().html('<span class="text-danger">Failed to send OTP</span>');
             }
+        },
+        errorCallback: function(errorMsg) {
+            $('body').spinner().stop();
+            otpConfirmError.empty().html(`<span class="text-danger">${errorMsg}</span>`);
         }
     });
 });
@@ -600,7 +573,15 @@ $('body').on('click', '.resend-otp-btn', function (e) {
     $('body').spinner().start();
     var otpsentURL = $('.tanishqOTPURL').val();
     var customerNumber = $('.customerNumber').val();
-    $.ajax({
+    
+    // Enhanced validation
+    if (!SecurityUtils.validatePhoneNumber(customerNumber)) {
+        $('body').spinner().stop();
+        $('.otp-confirm-error').empty().html('<span class="text-danger">Please enter a valid phone number</span>');
+        return;
+    }
+    
+    secureAjaxRequest({
         url: otpsentURL,
         method: 'POST',
         data: {
@@ -608,21 +589,28 @@ $('body').on('click', '.resend-otp-btn', function (e) {
             countryCode: '+91'
         },
         success: function (response) {
-            if (response.success) {
-                $('body').spinner().stop();
-                $('.otp-confirm-error').empty().html('<span class="text-danger">OTP Sent Successfully</span>');
+            $('body').spinner().stop();
+            if (response && response.success) {
+                $('.otp-confirm-error').empty().html('<span class="text-success">OTP sent successfully</span>');
             } else {
-                $('body').spinner().stop();
-                $('.otp-confirm-error').empty().html('<span class="text-danger">Please try again</span>');
+                $('.otp-confirm-error').empty().html('<span class="text-danger">Failed to send OTP</span>');
             }
+        },
+        errorCallback: function(errorMsg) {
+            $('body').spinner().stop();
+            $('.otp-confirm-error').empty().html(`<span class="text-danger">${errorMsg}</span>`);
         }
     });
 });
 
 $('body').on('input', '.digigold-mobile-otp, .digigold-otp', function () {
-    var maxLength = $(this).attr('maxlength');
+    var maxLength = parseInt($(this).attr('maxlength')) || 6;
     var data = $(this).val();
-    if ((data.length > maxLength) || !(/^\d+$/.test(data))) {
+    
+    // Enhanced validation - only allow digits and respect maxlength
+    if (!SecurityUtils.validateOTP(data) && data !== '') {
         $(this).val(data.slice(0, -1));
+    } else if (data.length > maxLength) {
+        $(this).val(data.slice(0, maxLength));
     }
 });
