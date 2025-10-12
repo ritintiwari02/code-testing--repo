@@ -1524,4 +1524,10 @@ AdvancedDatabaseManager.process_xml_import_secure = process_xml_import_secure
 # Replace the vulnerable create_default_admin function
 create_default_admin = create_default_admin_secure
 
-logger.info("Security fixes applied successfully - all vulnerable methods replaced with secure implementations")
+logger.info("Security fixes applied successfully - all vulnerable methods replaced with secure implementations")# Additional imports needed for security fixes
+import shutil
+import json
+import base64
+from xml.parsers.expat import ParserCreate
+import xml.etree.ElementTree as ET
+from xml.etree.ElementTree import XMLParser
