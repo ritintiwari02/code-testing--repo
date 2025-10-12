@@ -1,0 +1,14 @@
+# Security dependencies for template engine fixes
+# Add these to your main requirements.txt
+
+# Jinja2 with sandboxing support
+Jinja2>=3.0.0
+
+# Input validation
+Cerberus>=1.3.4
+
+# Rate limiting (optional but recommended)
+Flask-Limiter>=2.1
+
+# Additional security headers (recommended)
+Flask-Talisman>=1.0.0
