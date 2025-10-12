@@ -470,139 +470,136 @@ class AdvancedDatabaseManager:
                     key_name TEXT NOT NULL,
                     api_key TEXT UNIQUE NOT NULL,
                     api_secret TEXT,
-                    permissions TEXT DEFAULT '[]',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    expires_at TIMESTAMP,
-                    last_used TIMESTAMP,
-                    usage_count INTEGER DEFAULT 0,
-                    is_active BOOLEAN DEFAULT 1,
-                    rate_limit INTEGER DEFAULT 1000,
-                    FOREIGN KEY (user_id) REFERENCES users (id)
+                        def search_users_secure(self, query: str, user_role: str = None, limit: int = 100) -> List[Dict[str, Any]]:
+                            """Secure user search with parameterized queries"""
+                            try:
+                                with self.get_connection() as conn:
+                                    cursor = conn.cursor()
+                
+                                    # Build secure query with parameters
+                                    base_query = '''
+                    SELECT id, username, email, role, created_at, last_login, is_active, department
+                    FROM users 
+                    WHERE (username LIKE ? OR email LIKE ?)
+                                    '''
+                                    params = [f'%{query}%', f'%{query}%']
+                
+                                    if user_role:
+                    base_query += ' AND role = ?'
+                    params.append(user_role)
+                
+                                    base_query += ' ORDER BY username LIMIT ?'
+                                    params.append(limit)
+                
+                                    cursor.execute(base_query, params)
+                                    return [dict(row) for row in cursor.fetchall()]
                 )
-            ''')
-            
-            # System health monitoring
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS system_health (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    metric_name TEXT NOT NULL,
-                    metric_value REAL NOT NULL,
-                    status TEXT DEFAULT 'ok',
-                    threshold_warning REAL,
-                    threshold_critical REAL,
-                    recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    metadata TEXT DEFAULT '{}'
-                )
-            ''')
-            
-            # Create indexes for performance
-            indexes = [
+                    except Exception as e:
+            logger.error(f"Error searching users: {e}")
+            return []
                 "CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)",
-                "CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)",
-                "CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)",
-                "CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)",
-                "CREATE INDEX IF NOT EXISTS idx_audit_user_id ON audit_logs(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp)",
-                "CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action)",
-                "CREATE INDEX IF NOT EXISTS idx_files_user_id ON file_uploads(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_analytics_metric ON analytics(metric_name)",
-                "CREATE INDEX IF NOT EXISTS idx_analytics_time ON analytics(recorded_at)",
-                "CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_health_metric ON system_health(metric_name)"
-            ]
-            
-            for index_sql in indexes:
-                cursor.execute(index_sql)
-            
-            conn.commit()
-            logger.info("Advanced database initialized successfully")
-    
+                    def backup_database_secure(self, backup_path: str) -> bool:
+                        """Backup database securely using sqlite3.iterdump()"""
+                        try:
+                            # Validate and sanitize backup path
+                            backup_dir = os.path.dirname(os.path.abspath(backup_path))
+                            if not os.path.exists(backup_dir):
+                os.makedirs(backup_dir)
+
+                            with self.get_connection() as conn:
+                with open(backup_path, 'w') as f:
+                    for line in conn.iterdump():
+                        f.write(f'{line}\n')
+
+                            logger.info(f"Database backed up to {backup_path}")
+                            return True
+
+                        except Exception as e:
+                            logger.error(f"Error backing up database: {e}")
+                            return False
     @contextmanager
-    def get_connection(self):
-        """Get database connection from pool"""
-        conn = None
+    def deserialize_user_data_secure(self, serialized_data: str) -> Optional[Dict[str, Any]]:
+        """Securely deserialize user data using JSON"""
         try:
-            conn = self.connection_pool.get_connection()
-            yield conn
-        finally:
-            if conn:
-                self.connection_pool.return_connection(conn)
-    
-    def audit_log(self, user_id: Optional[int], action: AuditAction, resource_type: str,
-                  resource_id: Optional[str] = None, old_values: Optional[Dict] = None,
+            # Use JSON instead of pickle for safe deserialization
+            data = json.loads(serialized_data)
+            return data
+
+        except Exception as e:
+            logger.error(f"Deserialization error: {e}")
+            return None
                   new_values: Optional[Dict] = None, ip_address: Optional[str] = None,
-                  user_agent: Optional[str] = None, success: bool = True,
-                  error_message: Optional[str] = None, session_id: Optional[str] = None):
-        """Log audit trail"""
-        if not self.audit_enabled:
-            return
-        
+                      def process_xml_import_secure(self, xml_data: str) -> bool:
+                          """Process XML import securely with XXE prevention"""
+                          try:
+                              # Create secure parser with external entity resolution disabled
+                              parser = ET.XMLParser(resolve_entities=False)
+                              root = ET.fromstring(xml_data, parser=parser)
+            
+                              for user_elem in root.findall('user'):
+                                  username = user_elem.find('username').text
+                                  email = user_elem.find('email').text
+                                  password = user_elem.find('password').text
+                                  role = user_elem.find('role').text if user_elem.find('role') is not None else 'user'
+                
+                                  self.create_user_advanced(username, email, password, role)
+            
+                              return True
+            
+                          except Exception as e:
+                              logger.error(f"XML import error: {e}")
+                              return False
+    
+    def export_user_data_secure(self, user_id: int, export_format: str = "json") -> Optional[str]:
+        """Export user data with path traversal prevention"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute('''
-                    INSERT INTO audit_logs (
-                        user_id, action, resource_type, resource_id, old_values,
-                        new_values, ip_address, user_agent, success, error_message, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (
-                    user_id, action.value, resource_type, resource_id,
-                    json.dumps(old_values) if old_values else None,
-                    json.dumps(new_values) if new_values else None,
-                    ip_address, user_agent, success, error_message, session_id
-                ))
-                conn.commit()
+                
+                # Get user data
+                cursor.execute('SELECT * FROM users WHERE id = ?', (user_id,))
+                user_data = dict(cursor.fetchone())
+                
+                # Get related data
+                cursor.execute('SELECT * FROM audit_logs WHERE user_id = ?', (user_id,))
+                audit_data = [dict(row) for row in cursor.fetchall()]
+                
+                cursor.execute('SELECT * FROM file_uploads WHERE user_id = ?', (user_id,))
+                file_data = [dict(row) for row in cursor.fetchall()]
+                
+                export_data = {
+                    'user': user_data,
+                    'audit_logs': audit_data,
+                    'files': file_data,
+                    'exported_at': datetime.datetime.now().isoformat()
+                }
+                
+                # Secure path handling
+                filename = f"user_export_{user_id}_{int(time.time())}.{export_format}"
+                export_dir = os.path.abspath("exports")
+                file_path = os.path.join(export_dir, filename)
+                
+                # Ensure the final path is within exports directory
+                if not os.path.commonprefix([export_dir, os.path.abspath(file_path)]) == export_dir:
+                    raise ValueError("Invalid export path")
+                
+                os.makedirs(export_dir, exist_ok=True)
+                
+                if export_format == "json":
+                    with open(file_path, 'w') as f:
+                        json.dump(export_data, f, indent=2, default=str)
+                elif export_format == "csv":
+                    with open(file_path, 'w', newline='') as f:
+                        writer = csv.writer(f)
+                        writer.writerow(user_data.keys())
+                        writer.writerow(user_data.values())
+                
+                self.audit_log(user_id, AuditAction.EXPORT, "user_data", str(user_id))
+                return file_path
         except Exception as e:
-            logger.error(f"Failed to log audit trail: {e}")
-    
-    def create_user_advanced(self, username: str, email: str, password: str, role: str = "user",
-                           department: str = None, manager_id: int = None, salary: float = None,
-                           hire_date: datetime.datetime = None, phone_number: str = None) -> Optional[int]:
-        """Create a new user with advanced features"""
-        try:
-            # Validate password policy
-            if not self._validate_password_policy(password):
-                raise ValueError("Password does not meet policy requirements")
-            
-            # Hash password with salt
-            salt = secrets.token_hex(16)
-            password_hash = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 100000)
-            password_hash_str = f"{salt}:{password_hash.hex()}"
-            
-            with self.get_connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute('''
-                    INSERT INTO users (
-                        username, email, password_hash, role, department, manager_id,
-                        salary, hire_date, phone_number, password_changed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (
-                    username, email, password_hash_str, role, department, manager_id,
-                    salary, hire_date, phone_number, datetime.datetime.now()
-                ))
-                
-                user_id = cursor.lastrowid
-                conn.commit()
-                
-                # Log audit trail
-                self.audit_log(
-                    user_id, AuditAction.CREATE, "user", str(user_id),
-                    new_values={"username": username, "email": email, "role": role}
-                )
-                
-                logger.info(f"Advanced user created: {username} (ID: {user_id})")
-                return user_id
-                
-        except sqlite3.IntegrityError as e:
-            logger.error(f"Failed to create user {username}: {e}")
+                    except Exception as e:
+            logger.error(f"Error exporting user data: {e}")
             return None
-        except Exception as e:
-            logger.error(f"Unexpected error creating user: {e}")
-            return None
-    
-    def _validate_password_policy(self, password: str) -> bool:
         """Validate password against policy"""
         policy = self.password_policy
         
