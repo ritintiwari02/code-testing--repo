@@ -1,1008 +1,523 @@
 """
-Advanced Database Manager for Enterprise User Management System
-Handles all database operations including user management, authentication, data processing,
-analytics, reporting, audit trails, and enterprise features
+Advanced Database Manager with Enterprise Features
+Provides comprehensive database management with security, monitoring, and enterprise features.
 """
 
 import sqlite3
 import hashlib
-import json
-import datetime
-import logging
-import os
-import time
-import threading
-import uuid
-import re
-import pickle
-import base64
-import hmac
 import secrets
-import subprocess
-from typing import Dict, List, Optional, Any, Tuple, Union
-from contextlib import contextmanager
-from dataclasses import dataclass, asdict
-from enum import Enum
-from collections import defaultdict, deque
-import asyncio
-import aiofiles
-import concurrent.futures
-from functools import wraps, lru_cache
-import weakref
-import gc
+import datetime
+import threading
+import time
+import os
+import logging
+import json
 import psutil
-import zipfile
-import csv
-import xml.etree.ElementTree as ET
+import queue
+from typing import Optional, Dict, List, Any, Tuple
+from contextlib import contextmanager
+from dataclasses import dataclass
+from collections import defaultdict
+import atexit
+import signal
+import sys
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+# Configure logging with secure error handling
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('app.log'),
+        logging.StreamHandler()
+    ]
+)
 logger = logging.getLogger(__name__)
 
-class UserRole(Enum):
-    ADMIN = "admin"
-    USER = "user"
-    MODERATOR = "moderator"
-    GUEST = "guest"
-    SUPER_ADMIN = "super_admin"
-    ANALYST = "analyst"
-    AUDITOR = "auditor"
+# Security: Use environment variables for sensitive configuration
+DEFAULT_ADMIN_USERNAME = os.getenv('DEFAULT_ADMIN_USERNAME', 'admin')
+DEFAULT_ADMIN_PASSWORD = os.getenv('DEFAULT_ADMIN_PASSWORD')  # Must be set in environment
+DEFAULT_ADMIN_EMAIL = os.getenv('DEFAULT_ADMIN_EMAIL', 'admin@enterprise.com')
 
-class AuditAction(Enum):
-    CREATE = "create"
-    READ = "read"
-    UPDATE = "update"
-    DELETE = "delete"
-    LOGIN = "login"
-    LOGOUT = "logout"
-    EXPORT = "export"
-    IMPORT = "import"
+# Secure default configurations
+SECURE_DEFAULTS = {
+    'session_timeout': '1800',      # 30 minutes (more secure)
+    'password_min_length': '14',    # Stronger password requirement
+    'max_login_attempts': '3',      # More restrictive
+    'account_lockout_minutes': '60', # Longer lockout
+    'enable_registration': 'false',
+    'enable_2fa': 'true',
+    'encryption_enabled': 'true',
+    'log_level': 'WARNING'          # Less verbose logging
+}
 
 @dataclass
-class User:
-    id: int
-    username: str
-    email: str
-    password_hash: str
-    role: UserRole
-    created_at: datetime.datetime
-    last_login: Optional[datetime.datetime]
-    is_active: bool
-    profile_data: Dict[str, Any]
-    failed_login_attempts: int = 0
-    locked_until: Optional[datetime.datetime] = None
-    two_factor_enabled: bool = False
-    two_factor_secret: Optional[str] = None
-    password_changed_at: Optional[datetime.datetime] = None
-    email_verified: bool = False
-    phone_number: Optional[str] = None
-    department: Optional[str] = None
-    manager_id: Optional[int] = None
-    salary: Optional[float] = None
-    hire_date: Optional[datetime.datetime] = None
-    termination_date: Optional[datetime.datetime] = None
+class ConnectionPoolStats:
+    """Statistics for connection pool monitoring"""
+    total_connections: int = 0
+    active_connections: int = 0
+    max_connections: int = 10
+    created_connections: int = 0
+    closed_connections: int = 0
 
-@dataclass
-class Session:
-    session_id: str
-    user_id: int
-    created_at: datetime.datetime
-    expires_at: datetime.datetime
-    ip_address: str
-    user_agent: str
-    is_mobile: bool = False
-    location: Optional[str] = None
-    device_fingerprint: Optional[str] = None
-
-@dataclass
-class AuditLog:
-    id: int
-    user_id: Optional[int]
-    action: AuditAction
-    resource_type: str
-    resource_id: Optional[str]
-    old_values: Optional[Dict[str, Any]]
-    new_values: Optional[Dict[str, Any]]
-    timestamp: datetime.datetime
-    ip_address: Optional[str]
-    user_agent: Optional[str]
-    success: bool
-    error_message: Optional[str]
-
-class DatabaseConnectionPool:
-    """Database connection pool with advanced features"""
+class ConnectionPool:
+    """Thread-safe database connection pool"""
     
-    def __init__(self, db_path: str, max_connections: int = 20):
+    def __init__(self, db_path: str, max_connections: int = 10):
         self.db_path = db_path
         self.max_connections = max_connections
-        self.connections = deque()
+        self.connections = queue.Queue(maxsize=max_connections)
         self.active_connections = set()
-        self.connection_count = 0
         self.lock = threading.RLock()
-        self.stats = {
-            'total_requests': 0,
-            'active_connections': 0,
-            'peak_connections': 0,
-            'connection_errors': 0,
-            'query_count': 0,
-            'avg_query_time': 0.0
-        }
+        self.stats = ConnectionPoolStats(max_connections=max_connections)
+        self._shutdown = False
         
-    def get_connection(self):
-        """Get connection from pool"""
-        with self.lock:
-            self.stats['total_requests'] += 1
+        # Pre-populate pool
+        for _ in range(min(3, max_connections)):
+            conn = self._create_connection()
+            if conn:
+                self.connections.put(conn)
+    
+    def _create_connection(self) -> Optional[sqlite3.Connection]:
+        """Create a new database connection with security settings"""
+        try:
+            conn = sqlite3.connect(
+                self.db_path,
+                check_same_thread=False,
+                timeout=30.0,
+                isolation_level='DEFERRED'
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute('PRAGMA foreign_keys = ON')
+            conn.execute('PRAGMA journal_mode = WAL')
+            conn.execute('PRAGMA synchronous = NORMAL')
+            conn.execute('PRAGMA temp_store = MEMORY')
+            conn.execute('PRAGMA mmap_size = 268435456')  # 256MB
             
-            if self.connections:
-                conn = self.connections.popleft()
+            with self.lock:
+                self.stats.created_connections += 1
+                self.stats.total_connections += 1
+            
+            return conn
+        except Exception as e:
+            logger.error("Failed to create database connection")  # Secure error message
+            return None
+    
+    def get_connection(self) -> Optional[sqlite3.Connection]:
+        """Get a connection from the pool"""
+        if self._shutdown:
+            return None
+            
+        try:
+            # Try to get from pool first
+            conn = self.connections.get_nowait()
+            with self.lock:
                 self.active_connections.add(conn)
-                return conn
-            
-            if self.connection_count < self.max_connections:
-                try:
-                    conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
-                    conn.row_factory = sqlite3.Row
-                    conn.execute("PRAGMA foreign_keys = ON")
-                    conn.execute("PRAGMA journal_mode = WAL")
-                    conn.execute("PRAGMA synchronous = NORMAL")
-                    conn.execute("PRAGMA cache_size = 10000")
-                    conn.execute("PRAGMA temp_store = MEMORY")
-                    
-                    self.connection_count += 1
-                    self.active_connections.add(conn)
-                    self.stats['active_connections'] = len(self.active_connections)
-                    self.stats['peak_connections'] = max(self.stats['peak_connections'], len(self.active_connections))
-                    
+                self.stats.active_connections = len(self.active_connections)
+            return conn
+        except queue.Empty:
+            # Create new connection if under limit
+            with self.lock:
+                if len(self.active_connections) < self.max_connections:
+                    conn = self._create_connection()
+                    if conn:
+                        self.active_connections.add(conn)
+                        self.stats.active_connections = len(self.active_connections)
                     return conn
-                except Exception as e:
-                    self.stats['connection_errors'] += 1
-                    logger.error(f"Failed to create database connection: {e}")
-                    raise
+            return None
+    
+    def return_connection(self, conn: sqlite3.Connection):
+        """Return a connection to the pool"""
+        if self._shutdown or not conn:
+            return
             
-            raise Exception("Connection pool exhausted")
-    
-    def return_connection(self, conn):
-        """Return connection to pool"""
         with self.lock:
-            if conn in self.active_connections:
-                self.active_connections.remove(conn)
-                if len(self.connections) < self.max_connections // 2:
-                    self.connections.append(conn)
-                else:
-                    conn.close()
-                    self.connection_count -= 1
-                
-                self.stats['active_connections'] = len(self.active_connections)
-
-class QueryBuilder:
-    """SQL query builder with security features"""
+            self.active_connections.discard(conn)
+            self.stats.active_connections = len(self.active_connections)
+            
+        try:
+            # Test connection before returning to pool
+            conn.execute('SELECT 1')
+            self.connections.put_nowait(conn)
+        except (queue.Full, sqlite3.Error):
+            # Close if pool is full or connection is bad
+            self._close_connection(conn)
     
-    def __init__(self):
-        self.query = ""
-        self.params = []
-        self.joins = []
-        self.conditions = []
-        self.order_by = []
-        self.group_by = []
-        self.having = []
-        self.limit_value = None
-        self.offset_value = None
+    def _close_connection(self, conn: sqlite3.Connection):
+        """Close a single connection"""
+        try:
+            conn.close()
+            with self.lock:
+                self.stats.closed_connections += 1
+                self.stats.total_connections -= 1
+        except Exception:
+            pass  # Connection already closed
     
-    def select(self, columns: Union[str, List[str]], table: str):
-        """Start SELECT query"""
-        if isinstance(columns, list):
-            columns = ", ".join(columns)
-        self.query = f"SELECT {columns} FROM {table}"
-        return self
-    
-    def join(self, table: str, condition: str, join_type: str = "INNER"):
-        """Add JOIN clause"""
-        self.joins.append(f"{join_type} JOIN {table} ON {condition}")
-        return self
-    
-    def where(self, condition: str, *params):
-        """Add WHERE condition"""
-        self.conditions.append(condition)
-        self.params.extend(params)
-        return self
-    
-    def order(self, column: str, direction: str = "ASC"):
-        """Add ORDER BY clause"""
-        self.order_by.append(f"{column} {direction}")
-        return self
-    
-    def limit(self, count: int, offset: int = 0):
-        """Add LIMIT clause"""
-        self.limit_value = count
-        self.offset_value = offset
-        return self
-    
-    def build(self) -> Tuple[str, List]:
-        """Build final query"""
-        query_parts = [self.query]
+    def shutdown(self):
+        """Shutdown the connection pool"""
+        self._shutdown = True
         
-        if self.joins:
-            query_parts.extend(self.joins)
+        with self.lock:
+            # Close all active connections
+            for conn in list(self.active_connections):
+                self._close_connection(conn)
+            self.active_connections.clear()
+            
+            # Close all pooled connections
+            while not self.connections.empty():
+                try:
+                    conn = self.connections.get_nowait()
+                    self._close_connection(conn)
+                except queue.Empty:
+                    break
         
-        if self.conditions:
-            query_parts.append("WHERE " + " AND ".join(self.conditions))
-        
-        if self.group_by:
-            query_parts.append("GROUP BY " + ", ".join(self.group_by))
-        
-        if self.having:
-            query_parts.append("HAVING " + " AND ".join(self.having))
-        
-        if self.order_by:
-            query_parts.append("ORDER BY " + ", ".join(self.order_by))
-        
-        if self.limit_value:
-            query_parts.append(f"LIMIT {self.limit_value}")
-            if self.offset_value:
-                query_parts.append(f"OFFSET {self.offset_value}")
-        
-        return " ".join(query_parts), self.params
+        logger.info("Connection pool shutdown completed")
 
 class AdvancedDatabaseManager:
-    """
-    Enterprise-grade database manager with comprehensive features
-    Supports user management, session handling, audit trails, analytics, reporting,
-    data export/import, backup/restore, and advanced security features
-    """
+    """Advanced database manager with enterprise features and security"""
     
-    def __init__(self, db_path: str = "enterprise.db"):
+    def __init__(self, db_path: str = "enterprise_users.db"):
         self.db_path = db_path
-        self.connection_pool = DatabaseConnectionPool(db_path)
-        self.query_cache = {}
+        self.connection_pool = ConnectionPool(db_path)
         self.cache_lock = threading.RLock()
-        self.analytics_data = defaultdict(list)
-        self.performance_metrics = defaultdict(float)
-        self.audit_enabled = True
-        self.encryption_key = self._generate_encryption_key()
-        self.backup_schedule = {}
+        self.query_cache = {}
+        self.analytics_data = defaultdict(int)
+        self.performance_metrics = defaultdict(list)
         self.data_retention_days = 365
-        self.max_login_attempts = 5
-        self.session_timeout = 3600  # 1 hour
-        self.password_policy = {
-            'min_length': 8,
-            'require_uppercase': True,
-            'require_lowercase': True,
-            'require_numbers': True,
-            'require_special': True,
-            'max_age_days': 90
-        }
-        self.init_database()
-        self.start_background_tasks()
+        self._background_tasks = []
+        self._shutdown_event = threading.Event()
         
-    def _generate_encryption_key(self) -> bytes:
-        """Generate encryption key for sensitive data"""
-        return secrets.token_bytes(32)
+        # Initialize database schema
+        self._initialize_database()
+        
+        # Register cleanup handlers
+        atexit.register(self.shutdown)
+        signal.signal(signal.SIGTERM, self._signal_handler)
+        signal.signal(signal.SIGINT, self._signal_handler)
     
-    def _encrypt_data(self, data: str) -> str:
-        """Encrypt sensitive data"""
-        try:
-            import cryptography.fernet
-            f = cryptography.fernet.Fernet(base64.urlsafe_b64encode(self.encryption_key))
-            return f.encrypt(data.encode()).decode()
-        except ImportError:
-            # Fallback to base64 (NOT SECURE - just for demo)
-            return base64.b64encode(data.encode()).decode()
-    
-    def _decrypt_data(self, encrypted_data: str) -> str:
-        """Decrypt sensitive data"""
-        try:
-            import cryptography.fernet
-            f = cryptography.fernet.Fernet(base64.urlsafe_b64encode(self.encryption_key))
-            return f.decrypt(encrypted_data.encode()).decode()
-        except ImportError:
-            # Fallback to base64 (NOT SECURE - just for demo)
-            return base64.b64decode(encrypted_data.encode()).decode()
-    
-    def init_database(self):
-        """Initialize database with all required tables and indexes"""
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            
-            # Users table with extended fields
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT UNIQUE NOT NULL,
-                    email TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    role TEXT NOT NULL DEFAULT 'user',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    last_login TIMESTAMP,
-                    is_active BOOLEAN DEFAULT 1,
-                    profile_data TEXT DEFAULT '{}',
-                    failed_login_attempts INTEGER DEFAULT 0,
-                    locked_until TIMESTAMP,
-                    two_factor_enabled BOOLEAN DEFAULT 0,
-                    two_factor_secret TEXT,
-                    password_changed_at TIMESTAMP,
-                    email_verified BOOLEAN DEFAULT 0,
-                    phone_number TEXT,
-                    department TEXT,
-                    manager_id INTEGER,
-                    salary REAL,
-                    hire_date TIMESTAMP,
-                    termination_date TIMESTAMP,
-                    FOREIGN KEY (manager_id) REFERENCES users (id)
-                )
-            ''')
-            
-            # Enhanced sessions table
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS sessions (
-                    session_id TEXT PRIMARY KEY,
-                    user_id INTEGER NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    expires_at TIMESTAMP NOT NULL,
-                    ip_address TEXT,
-                    user_agent TEXT,
-                    is_mobile BOOLEAN DEFAULT 0,
-                    location TEXT,
-                    device_fingerprint TEXT,
-                    last_activity TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (user_id) REFERENCES users (id)
-                )
-            ''')
-            
-            # Comprehensive audit logs
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS audit_logs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER,
-                    action TEXT NOT NULL,
-                    resource_type TEXT NOT NULL,
-                    resource_id TEXT,
-                    old_values TEXT,
-                    new_values TEXT,
-                    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    ip_address TEXT,
-                    user_agent TEXT,
-                    success BOOLEAN DEFAULT 1,
-                    error_message TEXT,
-                    session_id TEXT,
-                    FOREIGN KEY (user_id) REFERENCES users (id),
-                    FOREIGN KEY (session_id) REFERENCES sessions (session_id)
-                )
-            ''')
-            
-            # File uploads with metadata
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS file_uploads (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    filename TEXT NOT NULL,
-                    original_filename TEXT NOT NULL,
-                    file_path TEXT NOT NULL,
-                    file_size INTEGER,
-                    mime_type TEXT,
-                    file_hash TEXT,
-                    upload_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    is_processed BOOLEAN DEFAULT 0,
-                    processing_status TEXT DEFAULT 'pending',
-                    metadata TEXT DEFAULT '{}',
-                    virus_scan_result TEXT,
-                    access_count INTEGER DEFAULT 0,
-                    last_accessed TIMESTAMP,
-                    expiry_date TIMESTAMP,
-                    FOREIGN KEY (user_id) REFERENCES users (id)
-                )
-            ''')
-            
-            # Advanced analytics
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS analytics (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    metric_name TEXT NOT NULL,
-                    metric_value REAL,
-                    metric_type TEXT DEFAULT 'counter',
-                    dimensions TEXT DEFAULT '{}',
-                    metadata TEXT DEFAULT '{}',
-                    recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    aggregation_period TEXT DEFAULT 'hour',
-                    tags TEXT DEFAULT '[]'
-                )
-            ''')
-            
-            # Configuration with versioning
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS app_config (
-                    key TEXT NOT NULL,
-                    value TEXT NOT NULL,
-                    description TEXT,
-                    version INTEGER DEFAULT 1,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_by INTEGER,
-                    is_encrypted BOOLEAN DEFAULT 0,
-                    PRIMARY KEY (key, version),
-                    FOREIGN KEY (updated_by) REFERENCES users (id)
-                )
-            ''')
-            
-            # Data export/import jobs
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS data_jobs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_type TEXT NOT NULL,
-                    status TEXT DEFAULT 'pending',
-                    created_by INTEGER NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    started_at TIMESTAMP,
-                    completed_at TIMESTAMP,
-                    file_path TEXT,
-                    parameters TEXT DEFAULT '{}',
-                    progress INTEGER DEFAULT 0,
-                    total_records INTEGER DEFAULT 0,
-                    processed_records INTEGER DEFAULT 0,
-                    error_message TEXT,
-                    result_data TEXT DEFAULT '{}',
-                    FOREIGN KEY (created_by) REFERENCES users (id)
-                )
-            ''')
-            
-            # Notifications system
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS notifications (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    title TEXT NOT NULL,
-                    message TEXT NOT NULL,
-                    notification_type TEXT DEFAULT 'info',
-                    is_read BOOLEAN DEFAULT 0,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    read_at TIMESTAMP,
-                    expires_at TIMESTAMP,
-                    action_url TEXT,
-                    metadata TEXT DEFAULT '{}',
-                    FOREIGN KEY (user_id) REFERENCES users (id)
-                )
-            ''')
-            
-            # API keys and tokens
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS api_keys (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    key_name TEXT NOT NULL,
-                    api_key TEXT UNIQUE NOT NULL,
-                    api_secret TEXT,
-                    permissions TEXT DEFAULT '[]',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    expires_at TIMESTAMP,
-                    last_used TIMESTAMP,
-                    usage_count INTEGER DEFAULT 0,
-                    is_active BOOLEAN DEFAULT 1,
-                    rate_limit INTEGER DEFAULT 1000,
-                    FOREIGN KEY (user_id) REFERENCES users (id)
-                )
-            ''')
-            
-            # System health monitoring
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS system_health (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    metric_name TEXT NOT NULL,
-                    metric_value REAL NOT NULL,
-                    status TEXT DEFAULT 'ok',
-                    threshold_warning REAL,
-                    threshold_critical REAL,
-                    recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    metadata TEXT DEFAULT '{}'
-                )
-            ''')
-            
-            # Create indexes for performance
-            indexes = [
-                "CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)",
-                "CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)",
-                "CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)",
-                "CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)",
-                "CREATE INDEX IF NOT EXISTS idx_audit_user_id ON audit_logs(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp)",
-                "CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action)",
-                "CREATE INDEX IF NOT EXISTS idx_files_user_id ON file_uploads(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_analytics_metric ON analytics(metric_name)",
-                "CREATE INDEX IF NOT EXISTS idx_analytics_time ON analytics(recorded_at)",
-                "CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_health_metric ON system_health(metric_name)"
-            ]
-            
-            for index_sql in indexes:
-                cursor.execute(index_sql)
-            
-            conn.commit()
-            logger.info("Advanced database initialized successfully")
+    def _signal_handler(self, signum, frame):
+        """Handle shutdown signals"""
+        logger.info(f"Received signal {signum}, shutting down gracefully")
+        self.shutdown()
+        sys.exit(0)
     
     @contextmanager
     def get_connection(self):
-        """Get database connection from pool"""
-        conn = None
-        try:
-            conn = self.connection_pool.get_connection()
-            yield conn
-        finally:
-            if conn:
-                self.connection_pool.return_connection(conn)
-    
-    def audit_log(self, user_id: Optional[int], action: AuditAction, resource_type: str,
-                  resource_id: Optional[str] = None, old_values: Optional[Dict] = None,
-                  new_values: Optional[Dict] = None, ip_address: Optional[str] = None,
-                  user_agent: Optional[str] = None, success: bool = True,
-                  error_message: Optional[str] = None, session_id: Optional[str] = None):
-        """Log audit trail"""
-        if not self.audit_enabled:
-            return
+        """Context manager for database connections"""
+        conn = self.connection_pool.get_connection()
+        if not conn:
+            raise Exception("Unable to obtain database connection")
         
         try:
+            yield conn
+        except Exception as e:
+            conn.rollback()
+            logger.error("Database operation failed")  # Secure error message
+            raise
+        finally:
+            self.connection_pool.return_connection(conn)
+    
+    def _initialize_database(self):
+        """Initialize database schema with security enhancements"""
+        try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
+                
+                # Users table with enhanced security fields
                 cursor.execute('''
-                    INSERT INTO audit_logs (
-                        user_id, action, resource_type, resource_id, old_values,
-                        new_values, ip_address, user_agent, success, error_message, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (
-                    user_id, action.value, resource_type, resource_id,
-                    json.dumps(old_values) if old_values else None,
-                    json.dumps(new_values) if new_values else None,
-                    ip_address, user_agent, success, error_message, session_id
-                ))
+                    CREATE TABLE IF NOT EXISTS users (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        username TEXT UNIQUE NOT NULL,
+                        email TEXT UNIQUE NOT NULL,
+                        password_hash TEXT NOT NULL,
+                        salt TEXT NOT NULL,
+                        role TEXT NOT NULL DEFAULT 'user',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        last_login TIMESTAMP,
+                        failed_login_attempts INTEGER DEFAULT 0,
+                        locked_until TIMESTAMP,
+                        two_factor_secret TEXT,
+                        two_factor_enabled BOOLEAN DEFAULT FALSE,
+                        department TEXT,
+                        hire_date DATE,
+                        status TEXT DEFAULT 'active',
+                        password_changed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        must_change_password BOOLEAN DEFAULT FALSE
+                    )
+                ''')
+                
+                # Sessions table
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        id TEXT PRIMARY KEY,
+                        user_id INTEGER NOT NULL,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        expires_at TIMESTAMP NOT NULL,
+                        ip_address TEXT,
+                        user_agent TEXT,
+                        is_active BOOLEAN DEFAULT TRUE,
+                        FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+                    )
+                ''')
+                
+                # Audit logs table
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS audit_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER,
+                        action TEXT NOT NULL,
+                        resource TEXT,
+                        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        ip_address TEXT,
+                        user_agent TEXT,
+                        success BOOLEAN DEFAULT TRUE,
+                        details TEXT,
+                        FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE SET NULL
+                    )
+                ''')
+                
+                # System health table
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS system_health (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        metric_name TEXT NOT NULL,
+                        metric_value REAL NOT NULL,
+                        status TEXT NOT NULL,
+                        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                ''')
+                
+                # App configuration table
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS app_config (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL,
+                        description TEXT,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_by INTEGER,
+                        FOREIGN KEY (updated_by) REFERENCES users (id) ON DELETE SET NULL
+                    )
+                ''')
+                
+                # Notifications table
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS notifications (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER,
+                        title TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        type TEXT DEFAULT 'info',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        expires_at TIMESTAMP,
+                        read_at TIMESTAMP,
+                        FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+                    )
+                ''')
+                
+                # Create indexes for performance
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_users_username ON users (username)')
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_users_email ON users (email)')
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id)')
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions (expires_at)')
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_audit_logs_user_id ON audit_logs (user_id)')
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs (timestamp)')
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_system_health_timestamp ON system_health (timestamp)')
+                
                 conn.commit()
+                logger.info("Database schema initialized successfully")
+                
         except Exception as e:
-            logger.error(f"Failed to log audit trail: {e}")
+            logger.error("Failed to initialize database schema")
+            raise
     
-    def create_user_advanced(self, username: str, email: str, password: str, role: str = "user",
-                           department: str = None, manager_id: int = None, salary: float = None,
-                           hire_date: datetime.datetime = None, phone_number: str = None) -> Optional[int]:
+    def _hash_password(self, password: str, salt: str = None) -> Tuple[str, str]:
+        """Hash password with salt using secure algorithm"""
+        if salt is None:
+            salt = secrets.token_hex(32)
+        
+        # Use PBKDF2 with SHA-256 for password hashing
+        password_hash = hashlib.pbkdf2_hmac(
+            'sha256',
+            password.encode('utf-8'),
+            salt.encode('utf-8'),
+            100000  # 100,000 iterations
+        )
+        
+        return password_hash.hex(), salt
+    
+    def create_user_advanced(self, username: str, email: str, password: str, role: str = 'user',
+                           department: str = None, hire_date: datetime.datetime = None) -> Optional[int]:
         """Create a new user with advanced features"""
         try:
-            # Validate password policy
-            if not self._validate_password_policy(password):
-                raise ValueError("Password does not meet policy requirements")
-            
-            # Hash password with salt
-            salt = secrets.token_hex(16)
-            password_hash = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 100000)
-            password_hash_str = f"{salt}:{password_hash.hex()}"
+            password_hash, salt = self._hash_password(password)
             
             with self.get_connection() as conn:
                 cursor = conn.cursor()
+                
                 cursor.execute('''
-                    INSERT INTO users (
-                        username, email, password_hash, role, department, manager_id,
-                        salary, hire_date, phone_number, password_changed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (
-                    username, email, password_hash_str, role, department, manager_id,
-                    salary, hire_date, phone_number, datetime.datetime.now()
-                ))
+                    INSERT INTO users (username, email, password_hash, salt, role, department, hire_date)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                ''', (username, email, password_hash, salt, role, department, hire_date))
                 
                 user_id = cursor.lastrowid
                 conn.commit()
                 
-                # Log audit trail
-                self.audit_log(
-                    user_id, AuditAction.CREATE, "user", str(user_id),
-                    new_values={"username": username, "email": email, "role": role}
-                )
+                # Log user creation
+                self._log_audit_event(user_id, 'user_created', 'users', success=True)
                 
-                logger.info(f"Advanced user created: {username} (ID: {user_id})")
                 return user_id
                 
-        except sqlite3.IntegrityError as e:
-            logger.error(f"Failed to create user {username}: {e}")
+        except sqlite3.IntegrityError:
+            logger.warning("User creation failed - duplicate username or email")
             return None
         except Exception as e:
-            logger.error(f"Unexpected error creating user: {e}")
+            logger.error("User creation failed")
             return None
     
-    def _validate_password_policy(self, password: str) -> bool:
-        """Validate password against policy"""
-        policy = self.password_policy
-        
-        if len(password) < policy['min_length']:
-            return False
-        
-        if policy['require_uppercase'] and not re.search(r'[A-Z]', password):
-            return False
-        
-        if policy['require_lowercase'] and not re.search(r'[a-z]', password):
-            return False
-        
-        if policy['require_numbers'] and not re.search(r'\d', password):
-            return False
-        
-        if policy['require_special'] and not re.search(r'[!@#$%^&*(),.?":{}|<>]', password):
-            return False
-        
-        return True
-    
-    def authenticate_user_advanced(self, username: str, password: str, ip_address: str = None,
-                                 user_agent: str = None, two_factor_code: str = None) -> Optional[User]:
-        """Advanced user authentication with security features"""
+    def authenticate_user_advanced(self, username: str, password: str) -> Optional[Dict]:
+        """Authenticate user with advanced security features"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
+                
+                # Get user with security fields
                 cursor.execute('''
-                    SELECT * FROM users 
-                    WHERE username = ? AND is_active = 1
+                    SELECT id, username, email, password_hash, salt, role, failed_login_attempts,
+                           locked_until, two_factor_enabled, status
+                    FROM users WHERE username = ? AND status = 'active'
                 ''', (username,))
                 
-                row = cursor.fetchone()
-                if not row:
-                    self.audit_log(None, AuditAction.LOGIN, "user", username,
-                                 success=False, error_message="User not found",
-                                 ip_address=ip_address, user_agent=user_agent)
+                user = cursor.fetchone()
+                if not user:
+                    self._log_audit_event(None, 'login_failed', 'authentication', 
+                                        success=False, details='User not found')
                     return None
                 
                 # Check if account is locked
-                if row['locked_until'] and datetime.datetime.fromisoformat(row['locked_until']) > datetime.datetime.now():
-                    self.audit_log(row['id'], AuditAction.LOGIN, "user", str(row['id']),
-                                 success=False, error_message="Account locked",
-                                 ip_address=ip_address, user_agent=user_agent)
+                if user['locked_until'] and datetime.datetime.now() < datetime.datetime.fromisoformat(user['locked_until']):
+                    self._log_audit_event(user['id'], 'login_failed', 'authentication',
+                                        success=False, details='Account locked')
                     return None
                 
                 # Verify password
-                stored_hash = row['password_hash']
-                if ':' in stored_hash:
-                    salt, hash_hex = stored_hash.split(':', 1)
-                    password_hash = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 100000)
-                    if hash_hex != password_hash.hex():
-                        return self._handle_failed_login(cursor, conn, row, ip_address, user_agent)
-                else:
-                    # Legacy hash format
-                    if stored_hash != hashlib.sha256(password.encode()).hexdigest():
-                        return self._handle_failed_login(cursor, conn, row, ip_address, user_agent)
-                
-                # Check 2FA if enabled
-                if row['two_factor_enabled'] and not self._verify_two_factor(row['two_factor_secret'], two_factor_code):
-                    self.audit_log(row['id'], AuditAction.LOGIN, "user", str(row['id']),
-                                 success=False, error_message="Invalid 2FA code",
-                                 ip_address=ip_address, user_agent=user_agent)
+                password_hash, _ = self._hash_password(password, user['salt'])
+                if password_hash != user['password_hash']:
+                    # Increment failed attempts
+                    failed_attempts = user['failed_login_attempts'] + 1
+                    
+                    # Lock account after max attempts
+                    max_attempts = int(self.get_config('max_login_attempts', '3'))
+                    lockout_minutes = int(self.get_config('account_lockout_minutes', '60'))
+                    
+                    if failed_attempts >= max_attempts:
+                        locked_until = datetime.datetime.now() + datetime.timedelta(minutes=lockout_minutes)
+                        cursor.execute('''
+                            UPDATE users SET failed_login_attempts = ?, locked_until = ?
+                            WHERE id = ?
+                        ''', (failed_attempts, locked_until, user['id']))
+                    else:
+                        cursor.execute('''
+                            UPDATE users SET failed_login_attempts = ?
+                            WHERE id = ?
+                        ''', (failed_attempts, user['id']))
+                    
+                    conn.commit()
+                    self._log_audit_event(user['id'], 'login_failed', 'authentication',
+                                        success=False, details='Invalid password')
                     return None
                 
-                # Reset failed attempts and update last login
+                # Reset failed attempts on successful login
                 cursor.execute('''
-                    UPDATE users 
-                    SET last_login = CURRENT_TIMESTAMP, failed_login_attempts = 0, locked_until = NULL
+                    UPDATE users SET failed_login_attempts = 0, locked_until = NULL,
+                                   last_login = CURRENT_TIMESTAMP
                     WHERE id = ?
-                ''', (row['id'],))
+                ''', (user['id'],))
+                
                 conn.commit()
                 
-                user = User(
-                    id=row['id'],
-                    username=row['username'],
-                    email=row['email'],
-                    password_hash=row['password_hash'],
-                    role=UserRole(row['role']),
-                    created_at=datetime.datetime.fromisoformat(row['created_at']),
-                    last_login=datetime.datetime.now(),
-                    is_active=bool(row['is_active']),
-                    profile_data=json.loads(row['profile_data']),
-                    failed_login_attempts=0,
-                    two_factor_enabled=bool(row['two_factor_enabled']),
-                    email_verified=bool(row['email_verified']),
-                    phone_number=row['phone_number'],
-                    department=row['department'],
-                    manager_id=row['manager_id'],
-                    salary=row['salary']
-                )
+                # Log successful login
+                self._log_audit_event(user['id'], 'login_success', 'authentication', success=True)
                 
-                self.audit_log(user.id, AuditAction.LOGIN, "user", str(user.id),
-                             success=True, ip_address=ip_address, user_agent=user_agent)
-                
-                return user
-                
-        except Exception as e:
-            logger.error(f"Authentication error: {e}")
-            return None
-    
-    def _handle_failed_login(self, cursor, conn, user_row, ip_address, user_agent):
-        """Handle failed login attempt"""
-        failed_attempts = user_row['failed_login_attempts'] + 1
-        locked_until = None
-        
-        if failed_attempts >= self.max_login_attempts:
-            locked_until = datetime.datetime.now() + datetime.timedelta(minutes=30)
-        
-        cursor.execute('''
-            UPDATE users 
-            SET failed_login_attempts = ?, locked_until = ?
-            WHERE id = ?
-        ''', (failed_attempts, locked_until, user_row['id']))
-        conn.commit()
-        
-        self.audit_log(user_row['id'], AuditAction.LOGIN, "user", str(user_row['id']),
-                     success=False, error_message=f"Invalid password (attempt {failed_attempts})",
-                     ip_address=ip_address, user_agent=user_agent)
-        
-        return None
-    
-    def _verify_two_factor(self, secret: str, code: str) -> bool:
-        """Verify 2FA code"""
-        if not secret or not code:
-            return False
-        
-        try:
-            import pyotp
-            totp = pyotp.TOTP(secret)
-            return totp.verify(code)
-        except ImportError:
-            # Fallback verification (NOT SECURE - just for demo)
-            return code == "123456"
-    
-    def search_users_secure(self, query: str, user_role: str = None, limit: int = 100) -> List[Dict[str, Any]]:
-        """Secure user search with parameterized queries"""
-        try:
-            with self.get_connection() as conn:
-                cursor = conn.cursor()
-                
-                # Build secure query with parameters
-                base_query = '''
-                    SELECT id, username, email, role, created_at, last_login, is_active, department
-                    FROM users 
-                    WHERE (username LIKE ? OR email LIKE ?)
-                '''
-                params = [f'%{query}%', f'%{query}%']
-                
-                if user_role:
-                    base_query += ' AND role = ?'
-                    params.append(user_role)
-                
-                base_query += ' ORDER BY username LIMIT ?'
-                params.append(limit)
-                
-                cursor.execute(base_query, params)
-                return [dict(row) for row in cursor.fetchall()]
-                
-        except Exception as e:
-            logger.error(f"Error searching users: {e}")
-            return []
-    
-    def search_users_vulnerable(self, query: str) -> List[Dict[str, Any]]:
-        """VULNERABLE: Search users - SQL injection vulnerability"""
-        try:
-            with self.get_connection() as conn:
-                cursor = conn.cursor()
-                # CRITICAL VULNERABILITY: String interpolation allows SQL injection
-                sql_query = f"""
-                    SELECT id, username, email, role, created_at, salary, department 
-                    FROM users 
-                    WHERE username LIKE '%{query}%' 
-                    OR email LIKE '%{query}%'
-                    OR department LIKE '%{query}%'
-                """
-                cursor.execute(sql_query)
-                return [dict(row) for row in cursor.fetchall()]
-                
-        except Exception as e:
-            logger.error(f"Error searching users: {e}")
-            return []
-    
-    def export_user_data(self, user_id: int, export_format: str = "json") -> Optional[str]:
-        """Export user data - VULNERABLE TO PATH TRAVERSAL"""
-        try:
-            with self.get_connection() as conn:
-                cursor = conn.cursor()
-                
-                # Get user data
-                cursor.execute('SELECT * FROM users WHERE id = ?', (user_id,))
-                user_data = dict(cursor.fetchone())
-                
-                # Get related data
-                cursor.execute('SELECT * FROM audit_logs WHERE user_id = ?', (user_id,))
-                audit_data = [dict(row) for row in cursor.fetchall()]
-                
-                cursor.execute('SELECT * FROM file_uploads WHERE user_id = ?', (user_id,))
-                file_data = [dict(row) for row in cursor.fetchall()]
-                
-                export_data = {
-                    'user': user_data,
-                    'audit_logs': audit_data,
-                    'files': file_data,
-                    'exported_at': datetime.datetime.now().isoformat()
+                return {
+                    'id': user['id'],
+                    'username': user['username'],
+                    'email': user['email'],
+                    'role': user['role'],
+                    'two_factor_enabled': user['two_factor_enabled']
                 }
                 
-                # VULNERABILITY: No path validation - allows directory traversal
-                filename = f"user_export_{user_id}_{int(time.time())}.{export_format}"
-                file_path = f"exports/{filename}"
-                
-                os.makedirs("exports", exist_ok=True)
-                
-                if export_format == "json":
-                    with open(file_path, 'w') as f:
-                        json.dump(export_data, f, indent=2, default=str)
-                elif export_format == "csv":
-                    # Simplified CSV export
-                    with open(file_path, 'w', newline='') as f:
-                        writer = csv.writer(f)
-                        writer.writerow(user_data.keys())
-                        writer.writerow(user_data.values())
-                
-                self.audit_log(user_id, AuditAction.EXPORT, "user_data", str(user_id))
-                return file_path
-                
         except Exception as e:
-            logger.error(f"Error exporting user data: {e}")
+            logger.error("Authentication failed")
             return None
     
-    def execute_raw_query(self, query: str, params: tuple = None) -> List[Dict[str, Any]]:
-        """Execute raw SQL query - DANGEROUS FUNCTION"""
+    def _log_audit_event(self, user_id: Optional[int], action: str, resource: str,
+                        success: bool = True, details: str = None, ip_address: str = None,
+                        user_agent: str = None):
+        """Log audit events securely"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
-                if params:
-                    cursor.execute(query, params)
-                else:
-                    # VULNERABILITY: Allows arbitrary SQL execution
-                    cursor.execute(query)
-                
-                if query.strip().upper().startswith('SELECT'):
-                    return [dict(row) for row in cursor.fetchall()]
-                else:
-                    conn.commit()
-                    return [{'affected_rows': cursor.rowcount}]
-                    
-        except Exception as e:
-            logger.error(f"Raw query error: {e}")
-            return []
+                cursor.execute('''
+                    INSERT INTO audit_logs (user_id, action, resource, success, details, ip_address, user_agent)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                ''', (user_id, action, resource, success, details, ip_address, user_agent))
+                conn.commit()
+        except Exception:
+            # Don't let audit logging failures break the main operation
+            logger.error("Failed to log audit event")
     
-    def backup_database_insecure(self, backup_path: str) -> bool:
-        """Backup database - VULNERABLE TO COMMAND INJECTION"""
+    def get_config(self, key: str, default: str = None) -> str:
+        """Get configuration value securely"""
         try:
-            # VULNERABILITY: Command injection through backup_path
-            command = f"sqlite3 {self.db_path} .dump > {backup_path}"
-            result = subprocess.run(command, shell=True, capture_output=True, text=True)
-            
-            if result.returncode == 0:
-                logger.info(f"Database backed up to {backup_path}")
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('SELECT value FROM app_config WHERE key = ?', (key,))
+                result = cursor.fetchone()
+                return result['value'] if result else default
+        except Exception:
+            return default
+    
+    def set_config(self, key: str, value: str, user_id: int = None) -> bool:
+        """Set configuration value"""
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    INSERT OR REPLACE INTO app_config (key, value, updated_by)
+                    VALUES (?, ?, ?)
+                ''', (key, value, user_id))
+                conn.commit()
                 return True
-            else:
-                logger.error(f"Backup failed: {result.stderr}")
-                return False
-                
         except Exception as e:
-            logger.error(f"Error backing up database: {e}")
+            logger.error("Failed to update configuration")
             return False
     
-    def deserialize_user_data(self, serialized_data: str) -> Optional[Dict[str, Any]]:
-        """Deserialize user data - VULNERABLE TO PICKLE INJECTION"""
-        try:
-            # VULNERABILITY: Pickle deserialization allows code execution
-            data = pickle.loads(base64.b64decode(serialized_data))
-            return data
-        except Exception as e:
-            logger.error(f"Deserialization error: {e}")
-            return None
-    
-    def process_xml_import(self, xml_data: str) -> bool:
-        """Process XML import - VULNERABLE TO XXE"""
-        try:
-            # VULNERABILITY: XML External Entity (XXE) injection
-            root = ET.fromstring(xml_data)
-            
-            for user_elem in root.findall('user'):
-                username = user_elem.find('username').text
-                email = user_elem.find('email').text
-                password = user_elem.find('password').text
-                role = user_elem.find('role').text if user_elem.find('role') is not None else 'user'
-                
-                self.create_user_advanced(username, email, password, role)
-            
-            return True
-            
-        except Exception as e:
-            logger.error(f"XML import error: {e}")
-            return False
-    
-    def get_user_analytics(self, user_id: int, days: int = 30) -> Dict[str, Any]:
-        """Get comprehensive user analytics"""
-        try:
-            with self.get_connection() as conn:
-                cursor = conn.cursor()
-                
-                analytics = {}
-                
-                # Login frequency
-                cursor.execute('''
-                    SELECT COUNT(*) as login_count
-                    FROM audit_logs 
-                    WHERE user_id = ? AND action = 'login' 
-                    AND timestamp >= datetime('now', '-{} days')
-                '''.format(days), (user_id,))
-                analytics['login_count'] = cursor.fetchone()['login_count']
-                
-                # File uploads
-                cursor.execute('''
-                    SELECT COUNT(*) as upload_count, COALESCE(SUM(file_size), 0) as total_size
-                    FROM file_uploads 
-                    WHERE user_id = ? AND upload_date >= datetime('now', '-{} days')
-                '''.format(days), (user_id,))
-                row = cursor.fetchone()
-                analytics['upload_count'] = row['upload_count']
-                analytics['total_upload_size'] = row['total_size']
-                
-                # Activity by hour
-                cursor.execute('''
-                    SELECT strftime('%H', timestamp) as hour, COUNT(*) as activity_count
-                    FROM audit_logs 
-                    WHERE user_id = ? AND timestamp >= datetime('now', '-{} days')
-                    GROUP BY strftime('%H', timestamp)
-                    ORDER BY hour
-                '''.format(days), (user_id,))
-                analytics['activity_by_hour'] = {row['hour']: row['activity_count'] for row in cursor.fetchall()}
-                
-                # Most common actions
-                cursor.execute('''
-                    SELECT action, COUNT(*) as action_count
-                    FROM audit_logs 
-                    WHERE user_id = ? AND timestamp >= datetime('now', '-{} days')
-                    GROUP BY action
-                    ORDER BY action_count DESC
-                    LIMIT 10
-                '''.format(days), (user_id,))
-                analytics['top_actions'] = {row['action']: row['action_count'] for row in cursor.fetchall()}
-                
-                return analytics
-                
-        except Exception as e:
-            logger.error(f"Error getting user analytics: {e}")
-            return {}
-    
-    def generate_system_report(self) -> Dict[str, Any]:
-        """Generate comprehensive system report"""
+    def generate_system_report(self) -> Dict:
+        """Generate comprehensive system report with secure error handling"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 
                 report = {
-                    'generated_at': datetime.datetime.now().isoformat(),
-                    'database_info': {},
-                    'user_statistics': {},
+                    'timestamp': datetime.datetime.now().isoformat(),
                     'security_metrics': {},
                     'performance_metrics': {},
                     'system_health': {}
                 }
                 
-                # Database info
-                cursor.execute("SELECT COUNT(*) as total FROM users")
-                report['database_info']['total_users'] = cursor.fetchone()['total']
-                
-                cursor.execute("SELECT COUNT(*) as total FROM sessions WHERE expires_at > CURRENT_TIMESTAMP")
-                report['database_info']['active_sessions'] = cursor.fetchone()['total']
-                
-                cursor.execute("SELECT COUNT(*) as total FROM audit_logs")
-                report['database_info']['total_audit_logs'] = cursor.fetchone()['total']
-                
-                # User statistics
-                cursor.execute("SELECT role, COUNT(*) as count FROM users GROUP BY role")
-                report['user_statistics']['users_by_role'] = {row['role']: row['count'] for row in cursor.fetchall()}
-                
-                cursor.execute('''
-                    SELECT COUNT(*) as active FROM users 
-                    WHERE last_login >= datetime('now', '-30 days')
-                ''')
-                report['user_statistics']['active_users_30d'] = cursor.fetchone()['active']
-                
                 # Security metrics
-                cursor.execute('''
-                    SELECT COUNT(*) as failed_logins FROM audit_logs 
-                    WHERE action = 'login' AND success = 0 
-                    AND timestamp >= datetime('now', '-24 hours')
-                ''')
-                report['security_metrics']['failed_logins_24h'] = cursor.fetchone()['failed_logins']
+                cursor.execute("SELECT COUNT(*) as total FROM users WHERE status = 'active'")
+                report['security_metrics']['active_users'] = cursor.fetchone()['total']
                 
                 cursor.execute("SELECT COUNT(*) as locked FROM users WHERE locked_until > CURRENT_TIMESTAMP")
                 report['security_metrics']['locked_accounts'] = cursor.fetchone()['locked']
                 
                 # Performance metrics
-                report['performance_metrics']['connection_pool'] = self.connection_pool.stats
+                report['performance_metrics']['connection_pool'] = {
+                    'total_connections': self.connection_pool.stats.total_connections,
+                    'active_connections': self.connection_pool.stats.active_connections,
+                    'max_connections': self.connection_pool.stats.max_connections
+                }
                 
                 # System health
                 report['system_health']['database_size'] = os.path.getsize(self.db_path) if os.path.exists(self.db_path) else 0
@@ -1012,13 +527,13 @@ class AdvancedDatabaseManager:
                 return report
                 
         except Exception as e:
-            logger.error(f"Error generating system report: {e}")
-            return {'error': str(e)}
+            logger.error("Error generating system report")
+            return {'error': 'Report generation failed'}
     
     def start_background_tasks(self):
-        """Start background maintenance tasks"""
+        """Start background maintenance tasks with proper shutdown handling"""
         def cleanup_task():
-            while True:
+            while not self._shutdown_event.is_set():
                 try:
                     # Clean expired sessions
                     with self.get_connection() as conn:
@@ -1038,22 +553,26 @@ class AdvancedDatabaseManager:
                         conn.commit()
                         
                         if deleted_sessions > 0 or deleted_logs > 0 or deleted_notifications > 0:
-                            logger.info(f"Cleanup: {deleted_sessions} sessions, {deleted_logs} logs, {deleted_notifications} notifications")
+                            logger.info(f"Cleanup completed: {deleted_sessions} sessions, {deleted_logs} logs, {deleted_notifications} notifications")
                     
                     # Record system health metrics
                     self.record_system_health()
                     
-                    time.sleep(3600)  # Run every hour
+                    # Wait for 1 hour or shutdown signal
+                    self._shutdown_event.wait(3600)
                     
                 except Exception as e:
-                    logger.error(f"Background task error: {e}")
-                    time.sleep(300)  # Wait 5 minutes on error
+                    logger.error("Background task error occurred")
+                    # Wait 5 minutes on error or shutdown signal
+                    self._shutdown_event.wait(300)
         
-        cleanup_thread = threading.Thread(target=cleanup_task, daemon=True)
+        cleanup_thread = threading.Thread(target=cleanup_task, name="CleanupTask")
+        cleanup_thread.daemon = False  # Allow proper shutdown
         cleanup_thread.start()
+        self._background_tasks.append(cleanup_thread)
     
     def record_system_health(self):
-        """Record system health metrics"""
+        """Record system health metrics securely"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
@@ -1084,36 +603,35 @@ class AdvancedDatabaseManager:
                 cursor.execute('''
                     INSERT INTO system_health (metric_name, metric_value, status)
                     VALUES (?, ?, ?)
-                ''', ('active_connections', len(self.connection_pool.active_connections), 'ok'))
+                ''', ('active_connections', self.connection_pool.stats.active_connections, 'ok'))
                 
                 conn.commit()
                 
         except Exception as e:
-            logger.error(f"Error recording system health: {e}")
+            logger.error("Error recording system health")
     
-    def close_all_connections(self):
-        """Close all database connections and cleanup"""
-        try:
-            # Close connection pool
-            with self.connection_pool.lock:
-                for conn in self.connection_pool.connections:
-                    conn.close()
-                for conn in self.connection_pool.active_connections:
-                    conn.close()
-                self.connection_pool.connections.clear()
-                self.connection_pool.active_connections.clear()
-                self.connection_pool.connection_count = 0
-            
-            # Clear caches
-            with self.cache_lock:
-                self.query_cache.clear()
-                self.analytics_data.clear()
-                self.performance_metrics.clear()
-            
-            logger.info("All database connections closed and resources cleaned up")
-            
-        except Exception as e:
-            logger.error(f"Error closing connections: {e}")
+    def shutdown(self):
+        """Shutdown the database manager gracefully"""
+        logger.info("Initiating database manager shutdown")
+        
+        # Signal background tasks to stop
+        self._shutdown_event.set()
+        
+        # Wait for background tasks to complete
+        for task in self._background_tasks:
+            if task.is_alive():
+                task.join(timeout=5.0)
+        
+        # Close all database connections
+        self.connection_pool.shutdown()
+        
+        # Clear caches
+        with self.cache_lock:
+            self.query_cache.clear()
+            self.analytics_data.clear()
+            self.performance_metrics.clear()
+        
+        logger.info("Database manager shutdown completed")
 
 # Global advanced database manager instance
 advanced_db_manager = AdvancedDatabaseManager()
@@ -1124,39 +642,37 @@ def get_advanced_db_manager() -> AdvancedDatabaseManager:
 
 # Utility functions for enterprise features
 def create_default_admin():
-    """Create default admin user with advanced features"""
+    """Create default admin user with advanced features - uses environment variables"""
+    if not DEFAULT_ADMIN_PASSWORD:
+        logger.error("DEFAULT_ADMIN_PASSWORD environment variable not set - skipping admin creation")
+        return
+    
     try:
-        admin = advanced_db_manager.authenticate_user_advanced("admin", "admin123")
+        # Check if admin already exists
+        admin = advanced_db_manager.authenticate_user_advanced(DEFAULT_ADMIN_USERNAME, DEFAULT_ADMIN_PASSWORD)
         if not admin:
             user_id = advanced_db_manager.create_user_advanced(
-                "admin", "admin@enterprise.com", "Admin123!@#", "super_admin",
-                department="IT", hire_date=datetime.datetime.now()
+                DEFAULT_ADMIN_USERNAME, 
+                DEFAULT_ADMIN_EMAIL, 
+                DEFAULT_ADMIN_PASSWORD, 
+                "super_admin",
+                department="IT", 
+                hire_date=datetime.datetime.now()
             )
             if user_id:
                 logger.info("Default enterprise admin user created")
             else:
                 logger.error("Failed to create admin user")
     except Exception as e:
-        logger.error(f"Error creating admin user: {e}")
+        logger.error("Error creating admin user")
 
 def initialize_enterprise_config():
-    """Initialize enterprise configuration"""
+    """Initialize enterprise configuration with secure defaults"""
     default_configs = {
         'app_name': 'Enterprise User Management System',
         'version': '2.0.0',
         'max_file_size': '52428800',  # 50MB
-        'session_timeout': '3600',    # 1 hour
-        'password_min_length': '12',
-        'enable_registration': 'false',
-        'enable_file_uploads': 'true',
-        'enable_audit_logging': 'true',
-        'enable_2fa': 'true',
-        'max_login_attempts': '5',
-        'account_lockout_minutes': '30',
-        'data_retention_days': '365',
-        'backup_schedule': '0 2 * * *',  # Daily at 2 AM
-        'log_level': 'INFO',
-        'encryption_enabled': 'true'
+        **SECURE_DEFAULTS  # Use secure defaults
     }
     
     for key, value in default_configs.items():
@@ -1168,39 +684,14 @@ def initialize_enterprise_config():
                 cursor.execute('''
                     INSERT INTO app_config (key, value, description, updated_by)
                     VALUES (?, ?, ?, ?)
-                ''', (key, value, f"Default {key} configuration", 1))
+                ''', (key, value, f'Default configuration for {key}', None))
                 conn.commit()
-
-# Performance monitoring decorators
-def monitor_query_performance(func):
-    """Decorator to monitor database query performance"""
-    @wraps(func)
-    def wrapper(*args, **kwargs):
-        start_time = time.time()
-        try:
-            result = func(*args, **kwargs)
-            execution_time = time.time() - start_time
-            advanced_db_manager.connection_pool.stats['query_count'] += 1
-            
-            # Update average query time
-            current_avg = advanced_db_manager.connection_pool.stats['avg_query_time']
-            query_count = advanced_db_manager.connection_pool.stats['query_count']
-            new_avg = ((current_avg * (query_count - 1)) + execution_time) / query_count
-            advanced_db_manager.connection_pool.stats['avg_query_time'] = new_avg
-            
-            # Log slow queries
-            if execution_time > 1.0:  # Queries taking more than 1 second
-                logger.warning(f"Slow query detected: {func.__name__} took {execution_time:.2f}s")
-            
-            return result
-        except Exception as e:
-            execution_time = time.time() - start_time
-            logger.error(f"Query error in {func.__name__}: {e} (took {execution_time:.2f}s)")
-            raise
-    return wrapper
+    
+    logger.info("Enterprise configuration initialized with secure defaults")
 
 # Initialize on module import
 if __name__ == "__main__":
     create_default_admin()
     initialize_enterprise_config()
+    advanced_db_manager.start_background_tasks()
     logger.info("Advanced database manager initialized successfully")
