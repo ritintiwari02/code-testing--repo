@@ -1,0 +1,39 @@
+# Security Requirements for Enhanced Protection
+# Install these packages to enable full security features
+
+# XXE Protection
+defusedxml>=0.7.1
+
+# Rate Limiting (recommended for production)
+Flask-Limiter>=2.6.2
+
+# Input Validation
+cerberus>=1.3.4
+marshmallow>=3.19.0
+
+# Secure Session Management (recommended alternatives)
+PyJWT>=2.6.0
+redis>=4.5.1
+
+# Additional Security Headers
+flask-talisman>=1.0.0
+
+# Logging and Monitoring
+structlog>=22.3.0
+
+# Content Security
+bleach>=5.0.1
+
+# File Type Detection
+python-magic>=0.4.27
+
+# Cryptographic Operations
+cryptography>=39.0.0
+
+# Environment Configuration
+python-dotenv>=0.21.0
+
+# Production WSGI Server
+gunicorn>=20.1.0
+
+# Note: Install with: pip install -r security-requirements.txt
