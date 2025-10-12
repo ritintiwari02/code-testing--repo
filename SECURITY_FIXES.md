@@ -177,3 +177,155 @@ LOG_SECURITY_EVENTS=true
 **Security Review Date:** 2025-10-12  
 **Next Review Due:** 2025-11-12  
 **Reviewed By:** Automated Security Remediation Agent
+---
+
+## 🔒 Template Engine Security Fixes
+
+### 5. Server-Side Template Injection (SSTI)
+**Risk Level:** Critical (9/10)
+
+**Issue:** Multiple SSTI vulnerabilities in template rendering system
+- **Vulnerability:** Direct use of `eval()` and unsafe template processing could lead to remote code execution
+- **Location:** `app/routes/template_routes.py` and `app/utils/template_engine.py`
+
+**Fixes Applied:**
+- ✅ Replaced unsafe `UnsafeTemplateEngine` with `SecureTemplateEngine`
+- ✅ Implemented Jinja2 SandboxedEnvironment to prevent code execution
+- ✅ Removed dangerous `eval()` calls completely
+- ✅ Added comprehensive input validation using Cerberus
+- ✅ Implemented template content sanitization and size limits
+- ✅ Added pattern filtering to block dangerous expressions
+
+**Code Changes:**
+```python
+# Before (Vulnerable)
+result = eval(expression, {"__builtins__": {}}, context)
+rendered = render_template_string(template_string, **context)
+
+# After (Secure)
+template = self.env.from_string(template_content)  # Sandboxed environment
+rendered = template.render(**context)
+```
+
+### 6. Template Path Traversal
+**Risk Level:** High (8/10)
+
+**Issue:** No path validation in template file loading
+- **Vulnerability:** Directory traversal attacks could access sensitive files
+- **Location:** `load_and_render_template()` method
+
+**Fixes Applied:**
+- ✅ Implemented template name sanitization
+- ✅ Added path traversal prevention using `os.path.abspath()`
+- ✅ Restricted file access to designated template directory
+- ✅ Added safe file extension validation (.html, .txt, .md only)
+- ✅ Implemented proper error handling for file operations
+
+### 7. Template Input Validation
+**Risk Level:** Medium (6/10)
+
+**Issue:** No validation of template content or context data
+- **Vulnerability:** Arbitrary data processing could lead to various attacks
+- **Location:** All template rendering endpoints
+
+**Fixes Applied:**
+- ✅ Schema-based validation using Cerberus library
+- ✅ Content size limits (1MB for templates, 10KB for messages)
+- ✅ Pattern matching for dangerous content detection
+- ✅ Context data type validation and sanitization
+- ✅ Recursive validation for nested data structures
+
+## 🛡️ Template Security Features
+
+### Sandboxed Template Engine
+- **Environment:** Jinja2 SandboxedEnvironment with restricted globals
+- **Auto-escaping:** Enabled for HTML/XML content to prevent XSS
+- **Size Limits:** Maximum template size of 1MB, message size of 10KB
+- **Pattern Filtering:** Blocks dangerous patterns like `__import__`, `eval`, `exec`, etc.
+- **Safe Globals:** Only allows safe built-in functions (len, str, int, etc.)
+
+### Route Security Enhancements
+- **Input Validation:** Cerberus-based schema validation for all endpoints
+- **Rate Limiting:** Configurable rate limits (10/min for rendering, 5/min for email)
+- **Error Handling:** Secure error responses with proper logging
+- **Content-Type Validation:** JSON-only endpoints with proper validation
+
+### File Security
+- **Path Sanitization:** Prevents directory traversal attacks
+- **Extension Validation:** Only allows safe file extensions
+- **Directory Restriction:** Templates must be in designated directory
+- **File Size Limits:** Prevents DoS through large file uploads
+
+## 📋 Template Security Checklist
+
+### Dependencies Required
+```bash
+# Install these dependencies
+pip install Jinja2>=3.0.0
+pip install Cerberus>=1.3.4
+pip install Flask-Limiter>=2.1  # Optional but recommended
+```
+
+### Configuration Steps
+1. **Template Directory Setup:**
+   ```bash
+   mkdir -p templates
+   chmod 755 templates
+   ```
+
+2. **Rate Limiting Configuration:**
+   ```python
+   from flask_limiter import Limiter
+   from flask_limiter.util import get_remote_address
+   
+   limiter = Limiter(
+       app,
+       key_func=get_remote_address,
+       default_limits=["200 per day", "50 per hour"]
+   )
+   ```
+
+3. **Logging Configuration:**
+   ```python
+   logging.basicConfig(
+       level=logging.INFO,
+       format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+   )
+   ```
+
+### Security Testing
+Test SSTI prevention:
+```bash
+# This should be blocked
+curl -X POST /api/templates/render \
+  -H "Content-Type: application/json" \
+  -d '{"template": "{{__import__(\"os\").system(\"ls\")}}", "context": {}}'
+```
+
+Test path traversal prevention:
+```bash
+# This should be blocked
+curl -X POST /api/templates/load-template \
+  -H "Content-Type: application/json" \
+  -d '{"template_name": "../../../etc/passwd", "context": {}}'
+```
+
+## 🚨 Template Security Warnings
+
+### Critical Security Notes
+1. **Rate Limiting:** Uncomment rate limiting decorators after configuring Flask-Limiter
+2. **Authentication:** Add proper authentication to template endpoints before production
+3. **Template Directory:** Ensure template directory has proper permissions (755)
+4. **Monitoring:** Monitor logs for security validation failures and attack attempts
+
+### Monitoring Recommendations
+- Track SSTI attack attempts in logs
+- Monitor template rendering performance
+- Watch for path traversal attempts
+- Log validation failures and security errors
+- Monitor rate limit violations
+
+---
+
+**Template Security Review Date:** 2025-10-12  
+**Template Fixes Applied By:** Automated Security Remediation Agent
