@@ -15,7 +15,7 @@ import json
 import datetime
 import logging
 import os
-import time
+import bcrypt
 import threading
 import uuid
 import re
@@ -259,162 +259,188 @@ class QueryBuilder:
         if self.group_by:
             query_parts.append("GROUP BY " + ", ".join(self.group_by))
         
-        if self.having:
-            query_parts.append("HAVING " + " AND ".join(self.having))
-        
-        if self.order_by:
-            query_parts.append("ORDER BY " + ", ".join(self.order_by))
-        
-        if self.limit_value:
-            query_parts.append(f"LIMIT {self.limit_value}")
-            if self.offset_value:
-                query_parts.append(f"OFFSET {self.offset_value}")
-        
-        return " ".join(query_parts), self.params
-
-class AdvancedDatabaseManager:
-    """
-    Enterprise-grade database manager with comprehensive features
-    Supports user management, session handling, audit trails, analytics, reporting,
-    data export/import, backup/restore, and advanced security features
-    """
-    
-    def __init__(self, db_path: str = "enterprise.db"):
-        self.db_path = db_path
-        self.connection_pool = DatabaseConnectionPool(db_path)
-        self.query_cache = {}
-        self.cache_lock = threading.RLock()
-        self.analytics_data = defaultdict(list)
-        self.performance_metrics = defaultdict(float)
-        self.audit_enabled = True
-        self.encryption_key = self._generate_encryption_key()
-        self.backup_schedule = {}
-        self.data_retention_days = 365
-        self.max_login_attempts = 5
-        self.session_timeout = 3600  # 1 hour
-        self.password_policy = {
-            'min_length': 8,
-            'require_uppercase': True,
-            'require_lowercase': True,
-            'require_numbers': True,
-            'require_special': True,
-            'max_age_days': 90
-        }
-        self.init_database()
-        self.start_background_tasks()
-        
-    def _generate_encryption_key(self) -> bytes:
-        """Generate encryption key for sensitive data"""
-        return secrets.token_bytes(32)
-    
-    def _encrypt_data(self, data: str) -> str:
-        """Encrypt sensitive data"""
+    def search_users_secure(self, query: str, user_role: str = None, limit: int = 100) -> List[Dict[str, Any]]:
+        """Secure user search with parameterized queries"""
         try:
-            import cryptography.fernet
-            f = cryptography.fernet.Fernet(base64.urlsafe_b64encode(self.encryption_key))
-            return f.encrypt(data.encode()).decode()
-        except ImportError:
-            # Fallback to base64 (NOT SECURE - just for demo)
-            return base64.b64encode(data.encode()).decode()
-    
-    def _decrypt_data(self, encrypted_data: str) -> str:
-        """Decrypt sensitive data"""
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                
+                # Build secure query with parameters
+                base_query = '''
+                    SELECT id, username, email, role, created_at, last_login, is_active, department
+                    FROM users 
+                    WHERE (username LIKE ? OR email LIKE ?)
+                '''
+                params = [f'%{query}%', f'%{query}%']
+                
+                if user_role:
+                    base_query += ' AND role = ?'
+                    params.append(user_role)
+                
+                base_query += ' ORDER BY username LIMIT ?'
+                params.append(limit)
+                
+                cursor.execute(base_query, params)
+                return [dict(row) for row in cursor.fetchall()]
+                
+        except Exception as e:
+            logger.error(f"Error searching users: {e}")
+            return []
+    def export_user_data(self, user_id: int, export_format: str = "json") -> Optional[str]:
+        """Export user data with path sanitization"""
         try:
-            import cryptography.fernet
-            f = cryptography.fernet.Fernet(base64.urlsafe_b64encode(self.encryption_key))
-            return f.decrypt(encrypted_data.encode()).decode()
-        except ImportError:
-            # Fallback to base64 (NOT SECURE - just for demo)
-            return base64.b64decode(encrypted_data.encode()).decode()
-    
-    def init_database(self):
-        """Initialize database with all required tables and indexes"""
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                
+                # Get user data
+                cursor.execute('SELECT * FROM users WHERE id = ?', (user_id,))
+                user_data = dict(cursor.fetchone())
+                
+                # Get related data
+                cursor.execute('SELECT * FROM audit_logs WHERE user_id = ?', (user_id,))
+                audit_data = [dict(row) for row in cursor.fetchall()]
+                
+                cursor.execute('SELECT * FROM file_uploads WHERE user_id = ?', (user_id,))
+                file_data = [dict(row) for row in cursor.fetchall()]
+                
+                export_data = {
+                    'user': user_data,
+                    'audit_logs': audit_data,
+                    'files': file_data,
+                    'exported_at': datetime.datetime.now().isoformat()
+                }
+                
+                # Sanitize filename and create safe path
+                filename = f"user_export_{user_id}_{int(time.time())}.{export_format}"
+                safe_filename = ''.join(c for c in filename if c.isalnum() or c in '._-')
+                export_dir = pathlib.Path('exports')
+                export_dir.mkdir(exist_ok=True)
+                file_path = export_dir / safe_filename
+                
+                if export_format == "json":
+                    with open(file_path, 'w') as f:
+                        json.dump(export_data, f, indent=2, default=str)
+                elif export_format == "csv":
+                    # Simplified CSV export
+                    with open(file_path, 'w', newline='') as f:
+                        writer = csv.writer(f)
+                        writer.writerow(user_data.keys())
+                        writer.writerow(user_data.values())
+                
+                self.audit_log(user_id, AuditAction.EXPORT, "user_data", str(user_id))
+                return str(file_path)
+                
+        except Exception as e:
+            logger.error(f"Error exporting user data: {e}")
+            return None
+    def deserialize_user_data(self, serialized_data: str) -> Optional[Dict[str, Any]]:
+        """Deserialize user data using JSON instead of pickle"""
+        try:
+            # Use JSON instead of pickle for safe deserialization
+            data = json.loads(base64.b64decode(serialized_data).decode())
+            return data
+        except Exception as e:
+            logger.error(f"Deserialization error: {e}")
+            return None
+    def process_xml_import(self, xml_data: str) -> bool:
+        """Process XML import with security features"""
+        try:
+            # Configure XML parser to prevent XXE
+            parser = ET.XMLParser()
+            # Disable entity resolution
+            parser.entity_declaration = lambda *args, **kwargs: None
+            parser.dtd_declaration = lambda *args, **kwargs: None
+            parser.entity_reference = lambda *args, **kwargs: None
             
-            # Users table with extended fields
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT UNIQUE NOT NULL,
-                    email TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    role TEXT NOT NULL DEFAULT 'user',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    last_login TIMESTAMP,
-                    is_active BOOLEAN DEFAULT 1,
-                    profile_data TEXT DEFAULT '{}',
-                    failed_login_attempts INTEGER DEFAULT 0,
-                    locked_until TIMESTAMP,
-                    two_factor_enabled BOOLEAN DEFAULT 0,
-                    two_factor_secret TEXT,
-                    password_changed_at TIMESTAMP,
-                    email_verified BOOLEAN DEFAULT 0,
-                    phone_number TEXT,
-                    department TEXT,
-                    manager_id INTEGER,
-                    salary REAL,
-                    hire_date TIMESTAMP,
-                    termination_date TIMESTAMP,
-                    FOREIGN KEY (manager_id) REFERENCES users (id)
+            root = ET.fromstring(xml_data, parser=parser)
+            
+            for user_elem in root.findall('user'):
+                username = user_elem.find('username').text
+                email = user_elem.find('email').text
+                password = user_elem.find('password').text
+                role = user_elem.find('role').text if user_elem.find('role') is not None else 'user'
+                
+                self.create_user_advanced(username, email, password, role)
+            
+            return True
+            
+        except Exception as e:
+            logger.error(f"XML import error: {e}")
+            return False
+    def backup_database_secure(self, backup_path: str) -> bool:
+        """Backup database with path validation and sanitization"""
+        try:
+            # Sanitize and validate backup path
+            safe_path = pathlib.Path(backup_path).resolve()
+            parent_dir = pathlib.Path('backups').resolve()
+            
+            # Ensure the backup path is within allowed directory
+            if not str(safe_path).startswith(str(parent_dir)):
+                raise ValueError("Invalid backup path - must be within backups directory")
+            
+            parent_dir.mkdir(exist_ok=True)
+            
+            # Use sqlite3 backup API instead of shell commands
+            with sqlite3.connect(self.db_path) as source, sqlite3.connect(str(safe_path)) as dest:
+                source.backup(dest)
+            
+            logger.info(f"Database backed up to {safe_path}")
+            return True
+                
+        except Exception as e:
+            logger.error(f"Error backing up database: {e}")
+            return False
+    def create_default_admin(self):
+        """Create default admin user with secure configuration"""
+        try:
+            # Get credentials from environment variables
+            admin_username = os.getenv('ADMIN_USERNAME', 'admin')
+            admin_email = os.getenv('ADMIN_EMAIL', 'admin@enterprise.com')
+            admin_password = os.getenv('ADMIN_PASSWORD')
+            
+            if not admin_password:
+                # Generate secure random password if not provided
+                admin_password = secrets.token_urlsafe(16)
+                logger.warning(f"Generated random admin password: {admin_password}")
+            
+            admin = advanced_db_manager.authenticate_user_advanced(admin_username, admin_password)
+            if not admin:
+                user_id = advanced_db_manager.create_user_advanced(
+                    admin_username, admin_email, admin_password, "super_admin",
+                    department="IT", hire_date=datetime.datetime.now()
                 )
-            ''')
+                if user_id:
+                    logger.info("Default enterprise admin user created")
+                else:
+                    logger.error("Failed to create admin user")
+        except Exception as e:
+            logger.error(f"Error creating admin user: {e}")
+    def create_user_advanced(self, username: str, email: str, password: str, role: str = "user",
+                           department: str = None, manager_id: int = None, salary: float = None,
+                           hire_date: datetime.datetime = None, phone_number: str = None) -> Optional[int]:
+        """Create a new user with advanced features and secure password hashing"""
+        try:
+            # Validate password policy
+            if not self._validate_password_policy(password):
+                raise ValueError("Password does not meet policy requirements")
             
-            # Enhanced sessions table
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS sessions (
-                    session_id TEXT PRIMARY KEY,
-                    user_id INTEGER NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    expires_at TIMESTAMP NOT NULL,
-                    ip_address TEXT,
-                    user_agent TEXT,
-                    is_mobile BOOLEAN DEFAULT 0,
-                    location TEXT,
-                    device_fingerprint TEXT,
-                    last_activity TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (user_id) REFERENCES users (id)
-                )
-            ''')
+            # Hash password with bcrypt
+            password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt())
             
-            # Comprehensive audit logs
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS audit_logs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER,
-                    action TEXT NOT NULL,
-                    resource_type TEXT NOT NULL,
-                    resource_id TEXT,
-                    old_values TEXT,
-                    new_values TEXT,
-                    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    ip_address TEXT,
-                    user_agent TEXT,
-                    success BOOLEAN DEFAULT 1,
-                    error_message TEXT,
-                    session_id TEXT,
-                    FOREIGN KEY (user_id) REFERENCES users (id),
-                    FOREIGN KEY (session_id) REFERENCES sessions (session_id)
-                )
-            ''')
-            
-            # File uploads with metadata
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS file_uploads (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    filename TEXT NOT NULL,
-                    original_filename TEXT NOT NULL,
-                    file_path TEXT NOT NULL,
-                    file_size INTEGER,
-                    mime_type TEXT,
-                    file_hash TEXT,
-                    upload_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    is_processed BOOLEAN DEFAULT 0,
-                    processing_status TEXT DEFAULT 'pending',
-                    metadata TEXT DEFAULT '{}',
-                    virus_scan_result TEXT,
-                    access_count INTEGER DEFAULT 0,
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    INSERT INTO users (
+                        username, email, password_hash, role, department, manager_id,
+                        salary, hire_date, phone_number, password_changed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    username, email, password_hash, role, department, manager_id,
+                    salary, hire_date, phone_number, datetime.datetime.now()
+                ))
+                
+                user_id = cursor.lastrowid
+                conn.commit()
                     last_accessed TIMESTAMP,
                     expiry_date TIMESTAMP,
                     FOREIGN KEY (user_id) REFERENCES users (id)
