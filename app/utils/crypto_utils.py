@@ -1,70 +1,119 @@
 """
-Cryptographic utilities with security vulnerabilities
+Cryptographic utilities - secure implementations.
+
+MASTER_KEY and ENCRYPTION_KEY must be provided via environment variables.
 """
 
 import hashlib
 import hmac
 import base64
 import os
-import random
+import secrets
 import string
 from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad, unpad
 from Crypto.Random import get_random_bytes
 
-# HARDCODED SECRETS - Should be in environment
-MASTER_KEY = "this_is_a_very_secret_key_123456789"
-ENCRYPTION_KEY = "abcdef1234567890" * 2  # 32 bytes
-IV_STATIC = "1234567890123456"  # VULNERABILITY: Static IV
+
+def _require_env(name: str) -> bytes:
+    """Read an environment variable and return its value as bytes.
+
+    Raises RuntimeError if the variable is not set or is empty.
+    """
+    value = os.environ.get(name, '')
+    if not value:
+        raise RuntimeError(
+            f"Required environment variable '{name}' is not set. "
+            "Generate a strong random value and export it before starting the application."
+        )
+    return value.encode()
+
 
 class CryptoManager:
-    """Cryptographic operations with vulnerabilities"""
-    
+    """Cryptographic operations using secure algorithms and random values."""
+
     def __init__(self):
-        self.master_key = MASTER_KEY.encode()
-        self.encryption_key = ENCRYPTION_KEY.encode()[:32]
-    
-    def weak_hash(self, data: str) -> str:
-        """VULNERABLE: Uses weak MD5 hashing"""
-        return hashlib.md5(data.encode()).hexdigest()
-    
-    def insecure_random_token(self, length: int = 16) -> str:
-        """VULNERABLE: Uses predictable random"""
-        random.seed(42)  # VULNERABILITY: Fixed seed
-        return ''.join(random.choices(string.ascii_letters + string.digits, k=length))
-    
-    def encrypt_with_static_iv(self, plaintext: str) -> str:
-        """VULNERABLE: Uses static IV"""
-        cipher = AES.new(self.encryption_key, AES.MODE_CBC, IV_STATIC.encode())
-        
-        # VULNERABILITY: No padding
-        padded_text = plaintext + ' ' * (16 - len(plaintext) % 16)
-        encrypted = cipher.encrypt(padded_text.encode())
-        
-        return base64.b64encode(encrypted).decode()
-    
-    def decrypt_with_static_iv(self, ciphertext: str) -> str:
-        """VULNERABLE: Uses static IV"""
-        cipher = AES.new(self.encryption_key, AES.MODE_CBC, IV_STATIC.encode())
-        encrypted_data = base64.b64decode(ciphertext)
-        decrypted = cipher.decrypt(encrypted_data)
-        
-        return decrypted.decode().rstrip()
-    
-    def weak_signature(self, message: str) -> str:
-        """VULNERABLE: Weak HMAC implementation"""
-        # VULNERABILITY: Uses MD5 for HMAC
-        return hmac.new(self.master_key, message.encode(), hashlib.md5).hexdigest()
-    
-    def timing_attack_verify(self, message: str, signature: str) -> bool:
-        """VULNERABLE: Timing attack"""
-        expected = self.weak_signature(message)
-        
-        # VULNERABILITY: Character-by-character comparison allows timing attacks
-        if len(signature) != len(expected):
+        # Keys must come from the environment; never hardcode them.
+        self._master_key: bytes = _require_env('MASTER_KEY')
+        raw_enc_key: bytes = _require_env('ENCRYPTION_KEY')
+        # AES-256 requires exactly 32 bytes; derive via SHA-256 if needed.
+        self._encryption_key: bytes = hashlib.sha256(raw_enc_key).digest()
+
+    # ------------------------------------------------------------------
+    # Hashing
+    # ------------------------------------------------------------------
+
+    def hash_password(self, password: str) -> str:
+        """Hash a password with PBKDF2-HMAC-SHA256 and a random salt.
+
+        Returns a string of the form ``salt_hex:hash_hex``.
+        """
+        salt = secrets.token_hex(16)
+        digest = hashlib.pbkdf2_hmac(
+            'sha256', password.encode(), salt.encode(), 200_000
+        )
+        return f"{salt}:{digest.hex()}"
+
+    def verify_password(self, password: str, stored: str) -> bool:
+        """Verify *password* against a value produced by :meth:`hash_password`."""
+        try:
+            salt, expected_hex = stored.split(':', 1)
+        except ValueError:
             return False
-        
-        for i in range(len(expected)):
-            if signature[i] != expected[i]:
-                return False
-        
-        return True
+        digest = hashlib.pbkdf2_hmac(
+            'sha256', password.encode(), salt.encode(), 200_000
+        )
+        return hmac.compare_digest(digest.hex(), expected_hex)
+
+    def secure_hash(self, data: str) -> str:
+        """Return a SHA-256 hex digest of *data*."""
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    # ------------------------------------------------------------------
+    # Token generation
+    # ------------------------------------------------------------------
+
+    def secure_random_token(self, length: int = 32) -> str:
+        """Return a cryptographically secure random URL-safe token."""
+        return secrets.token_urlsafe(length)
+
+    # ------------------------------------------------------------------
+    # Symmetric encryption (AES-256-CBC with random IV)
+    # ------------------------------------------------------------------
+
+    def encrypt(self, plaintext: str) -> str:
+        """Encrypt *plaintext* with AES-256-CBC and a fresh random IV.
+
+        Returns ``iv_b64:ciphertext_b64``.
+        """
+        iv = get_random_bytes(16)
+        cipher = AES.new(self._encryption_key, AES.MODE_CBC, iv)
+        padded = pad(plaintext.encode('utf-8'), AES.block_size)
+        ciphertext = cipher.encrypt(padded)
+        return (
+            base64.b64encode(iv).decode()
+            + ':'
+            + base64.b64encode(ciphertext).decode()
+        )
+
+    def decrypt(self, token: str) -> str:
+        """Decrypt a value produced by :meth:`encrypt`."""
+        iv_b64, ct_b64 = token.split(':', 1)
+        iv = base64.b64decode(iv_b64)
+        ciphertext = base64.b64decode(ct_b64)
+        cipher = AES.new(self._encryption_key, AES.MODE_CBC, iv)
+        plaintext = unpad(cipher.decrypt(ciphertext), AES.block_size)
+        return plaintext.decode('utf-8')
+
+    # ------------------------------------------------------------------
+    # HMAC signatures
+    # ------------------------------------------------------------------
+
+    def sign(self, message: str) -> str:
+        """Return an HMAC-SHA256 hex digest of *message*."""
+        return hmac.new(self._master_key, message.encode(), hashlib.sha256).hexdigest()
+
+    def verify_signature(self, message: str, signature: str) -> bool:
+        """Verify *signature* using a constant-time comparison to prevent timing attacks."""
+        expected = self.sign(message)
+        return hmac.compare_digest(expected, signature)
