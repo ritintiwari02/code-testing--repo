@@ -1,63 +1,74 @@
 """
-Database configuration with hardcoded credentials
+Database configuration - all credentials loaded from environment variables.
+Never hardcode passwords, keys, or connection strings in source code.
 """
 
 import os
 
-# HARDCODED DATABASE CREDENTIALS - Should be in environment variables
-DATABASE_CONFIGS = {
-    'development': {
-        'host': 'localhost',
-        'port': 5432,
-        'database': 'myapp_dev',
-        'username': 'dev_user',
-        'password': 'dev_password_123',  # HARDCODED
-        'ssl_mode': 'disable'
-    },
-    'staging': {
-        'host': 'staging-db.company.com',
-        'port': 5432,
-        'database': 'myapp_staging',
-        'username': 'staging_user',
-        'password': 'staging_secret_456',  # HARDCODED
-        'ssl_mode': 'require'
-    },
-    'production': {
-        'host': 'prod-db.company.com',
-        'port': 5432,
-        'database': 'myapp_production',
-        'username': 'prod_user',
-        'password': 'prod_super_secret_789',  # HARDCODED PRODUCTION PASSWORD
-        'ssl_mode': 'require',
-        'ssl_cert': '/path/to/client-cert.pem',
-        'ssl_key': '/path/to/client-key.pem',
-        'ssl_ca': '/path/to/ca-cert.pem'
-    }
-}
-
-# HARDCODED CONNECTION STRINGS
-CONNECTION_STRINGS = {
-    'postgresql': 'postgresql://prod_user:prod_super_secret_789@prod-db.company.com:5432/myapp_production',
-    'mysql': 'mysql://root:mysql_root_password@localhost:3306/myapp',
-    'mongodb': 'mongodb://admin:mongo_admin_pass@cluster.mongodb.net/myapp?retryWrites=true&w=majority'
-}
-
-# HARDCODED API KEYS FOR DATABASE SERVICES
-DB_SERVICE_KEYS = {
-    'aws_rds': 'AKIAIOSFODNN7EXAMPLE',
-    'aws_secret': 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
-    'mongodb_atlas': 'mongodb+srv://admin:AtlasPassword123@cluster0.mongodb.net/',
-    'redis_cloud': 'redis://default:redis_password_xyz@redis-cloud.com:6379'
-}
 
 def get_database_config(environment='development'):
-    """Get database configuration for environment"""
-    return DATABASE_CONFIGS.get(environment, DATABASE_CONFIGS['development'])
+    """Get database configuration for the given environment from env vars."""
+    configs = {
+        'development': {
+            'host': os.environ.get('DEV_DB_HOST', 'localhost'),
+            'port': int(os.environ.get('DEV_DB_PORT', '5432')),
+            'database': os.environ.get('DEV_DB_NAME', 'myapp_dev'),
+            'username': os.environ.get('DEV_DB_USER', 'dev_user'),
+            'password': os.environ.get('DEV_DB_PASSWORD', ''),
+            'ssl_mode': os.environ.get('DEV_DB_SSL_MODE', 'disable'),
+        },
+        'staging': {
+            'host': os.environ.get('STAGING_DB_HOST', 'staging-db.company.com'),
+            'port': int(os.environ.get('STAGING_DB_PORT', '5432')),
+            'database': os.environ.get('STAGING_DB_NAME', 'myapp_staging'),
+            'username': os.environ.get('STAGING_DB_USER', 'staging_user'),
+            'password': os.environ.get('STAGING_DB_PASSWORD', ''),
+            'ssl_mode': os.environ.get('STAGING_DB_SSL_MODE', 'require'),
+        },
+        'production': {
+            'host': os.environ.get('PROD_DB_HOST', ''),
+            'port': int(os.environ.get('PROD_DB_PORT', '5432')),
+            'database': os.environ.get('PROD_DB_NAME', ''),
+            'username': os.environ.get('PROD_DB_USER', ''),
+            'password': os.environ.get('PROD_DB_PASSWORD', ''),
+            'ssl_mode': os.environ.get('PROD_DB_SSL_MODE', 'require'),
+            'ssl_cert': os.environ.get('PROD_DB_SSL_CERT', ''),
+            'ssl_key': os.environ.get('PROD_DB_SSL_KEY', ''),
+            'ssl_ca': os.environ.get('PROD_DB_SSL_CA', ''),
+        },
+    }
+    return configs.get(environment, configs['development'])
+
 
 def get_connection_string(db_type='postgresql'):
-    """Get connection string for database type"""
-    return CONNECTION_STRINGS.get(db_type)
+    """Build a connection string from environment variables."""
+    env = os.environ.get('APP_ENV', 'development')
+    cfg = get_database_config(env)
+
+    if db_type == 'postgresql':
+        return (
+            f"postgresql://{cfg['username']}:{cfg['password']}"
+            f"@{cfg['host']}:{cfg['port']}/{cfg['database']}"
+        )
+    if db_type == 'mysql':
+        host = os.environ.get('MYSQL_HOST', 'localhost')
+        user = os.environ.get('MYSQL_USER', 'root')
+        pwd = os.environ.get('MYSQL_PASSWORD', '')
+        db = os.environ.get('MYSQL_DATABASE', 'myapp')
+        return f"mysql://{user}:{pwd}@{host}:3306/{db}"
+    if db_type == 'mongodb':
+        return os.environ.get('MONGODB_URI', '')
+    return ''
+
 
 def get_service_credentials(service):
-    """Get service credentials"""
-    return DB_SERVICE_KEYS.get(service)
+    """Get cloud service credentials from environment variables."""
+    credential_map = {
+        'aws_rds': {
+            'access_key': os.environ.get('AWS_ACCESS_KEY_ID', ''),
+            'secret_key': os.environ.get('AWS_SECRET_ACCESS_KEY', ''),
+        },
+        'mongodb_atlas': os.environ.get('MONGODB_ATLAS_URI', ''),
+        'redis_cloud': os.environ.get('REDIS_URL', ''),
+    }
+    return credential_map.get(service)

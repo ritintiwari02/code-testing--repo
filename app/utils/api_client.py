@@ -1,103 +1,116 @@
 """
-API client with SSL and certificate vulnerabilities
+Secure API client - SSL verification enabled, credentials from environment
 """
 
+import os
 import requests
-import urllib3
-import ssl
-import json
+import logging
 from typing import Dict, Any, Optional
 
-# VULNERABILITY: Disable SSL warnings
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+logger = logging.getLogger(__name__)
 
-# HARDCODED API ENDPOINTS
-PAYMENT_API_URL = "https://api.payment-gateway.com"
-USER_SYNC_API_URL = "https://internal-api.company.com"
-ANALYTICS_API_URL = "https://analytics.thirdparty.com"
+# API endpoints from environment variables
+PAYMENT_API_URL = os.environ.get('PAYMENT_API_URL', 'https://api.payment-gateway.com')
+USER_SYNC_API_URL = os.environ.get('USER_SYNC_API_URL', 'https://internal-api.company.com')
+ANALYTICS_API_URL = os.environ.get('ANALYTICS_API_URL', 'https://analytics.thirdparty.com')
 
-# HARDCODED CREDENTIALS
+# API keys from environment variables
 API_KEYS = {
-    'payment': 'pk_live_1234567890abcdef',
-    'analytics': 'ak_prod_abcdef1234567890',
-    'internal': 'internal_api_key_xyz789'
+    'payment': os.environ.get('PAYMENT_API_KEY', ''),
+    'analytics': os.environ.get('ANALYTICS_API_KEY', ''),
+    'internal': os.environ.get('INTERNAL_API_KEY', ''),
 }
 
-class InsecureAPIClient:
-    """API client with multiple security vulnerabilities"""
-    
+
+class SecureAPIClient:
+    """Secure API client with SSL verification and env-based credentials"""
+
     def __init__(self):
         self.session = requests.Session()
-        
-        # VULNERABILITY: Disable SSL verification globally
-        self.session.verify = False
-        
-        # VULNERABILITY: Ignore SSL certificate errors
-        self.session.mount('https://', requests.adapters.HTTPAdapter())
-    
+        # SSL verification enabled by default
+        self.session.verify = True
+
     def call_payment_api(self, payment_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Call payment API with insecure practices"""
+        """Call payment API securely"""
         try:
+            api_key = API_KEYS.get('payment')
+            if not api_key:
+                logger.error("PAYMENT_API_KEY not configured")
+                return None
+
             headers = {
-                'Authorization': f'Bearer {API_KEYS["payment"]}',  # HARDCODED
-                'Content-Type': 'application/json'
+                'Authorization': f'Bearer {api_key}',
+                'Content-Type': 'application/json',
             }
-            
-            # VULNERABILITY: No SSL verification
+
             response = self.session.post(
                 f"{PAYMENT_API_URL}/process",
                 json=payment_data,
                 headers=headers,
-                verify=False,  # VULNERABILITY: Explicit SSL bypass
-                timeout=30
+                timeout=30,
             )
-            
+            response.raise_for_status()
             return response.json()
-            
-        except Exception as e:
-            print(f"Payment API error: {e}")  # VULNERABILITY: Logs sensitive data
+
+        except requests.exceptions.RequestException as e:
+            logger.error("Payment API request failed")
             return None
-    
+
     def sync_user_data(self, user_data: Dict[str, Any]) -> bool:
         """Sync user data with internal API"""
         try:
-            # VULNERABILITY: Hardcoded credentials in URL
-            url = f"{USER_SYNC_API_URL}/sync?api_key={API_KEYS['internal']}"
-            
-            # VULNERABILITY: No certificate validation
-            context = ssl.create_default_context()
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
-            
-            response = requests.post(
-                url,
-                json=user_data,
-                verify=False,  # VULNERABILITY: No SSL verification
-                timeout=60
-            )
-            
-            return response.status_code == 200
-            
-        except Exception as e:
-            # VULNERABILITY: Logs full user data including PII
-            print(f"User sync failed: {e} | Data: {user_data}")
-            return False
-    
-    def send_analytics(self, event_data: Dict[str, Any]) -> bool:
-        """Send analytics data"""
-        try:
+            api_key = API_KEYS.get('internal')
+            if not api_key:
+                logger.error("INTERNAL_API_KEY not configured")
+                return False
+
             headers = {
-                'X-API-Key': API_KEYS['analytics'],  # HARDCODED
+                'Authorization': f'Bearer {api_key}',
                 'Content-Type': 'application/json',
-                'User-Agent': 'MyApp/1.0'
             }
-            
-            # VULNERABILITY: Sends data over HTTP instead of HTTPS
-            insecure_url = ANALYTICS_API_URL.replace('https://', 'http://')
-            
+
             response = requests.post(
-                f"{insecure_url}/events",
+                f"{USER_SYNC_API_URL}/sync",
+                json=user_data,
+                headers=headers,
+                timeout=60,
+            )
+            return response.status_code == 200
+
+        except requests.exceptions.RequestException as e:
+            logger.error("User sync request failed")
+            return False
+
+    def send_analytics(self, event_data: Dict[str, Any]) -> bool:
+        """Send analytics data over HTTPS"""
+        try:
+            api_key = API_KEYS.get('analytics')
+            if not api_key:
+                logger.error("ANALYTICS_API_KEY not configured")
+                return False
+
+            headers = {
+                'X-API-Key': api_key,
+                'Content-Type': 'application/json',
+                'User-Agent': 'MyApp/1.0',
+            }
+
+            # Always use HTTPS
+            secure_url = ANALYTICS_API_URL
+            if secure_url.startswith('http://'):
+                secure_url = 'https://' + secure_url[7:]
+
+            response = requests.post(
+                f"{secure_url}/events",
                 json=event_data,
+                headers=headers,
+                timeout=10,
+            )
+            return response.status_code == 200
+
+        except requests.exceptions.RequestException as e:
+            logger.error("Analytics request failed")
+            return False
                 headers=headers,
                 verify=False,
                 timeout=10

@@ -1,65 +1,60 @@
 """
-Input validation utilities with bypass vulnerabilities
+Input validation utilities - whitelist-based, parameterized query approach
 """
 
 import re
 import html
-import urllib.parse
+import os
 from typing import Optional, List
 
+# Allowed file extensions whitelist
+_ALLOWED_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.pdf', '.txt'}
+
+
 class InputValidator:
-    """Input validator with security flaws"""
-    
-    def __init__(self):
-        # VULNERABILITY: Incomplete blacklist
-        self.sql_blacklist = ['select', 'drop', 'delete', 'insert', 'update']
-        self.xss_blacklist = ['<script>', '</script>', 'javascript:', 'onload=']
-        
+    """Secure input validator using whitelists and proper escaping"""
+
     def validate_sql_input(self, user_input: str) -> bool:
-        """VULNERABLE: Blacklist can be bypassed"""
-        user_input_lower = user_input.lower()
-        
-        # VULNERABILITY: Case-sensitive and incomplete blacklist
-        for keyword in self.sql_blacklist:
-            if keyword in user_input_lower:
-                return False
-        
-        # VULNERABILITY: Doesn't check for encoded or obfuscated SQL
-        return True
-    
+        """
+        NOTE: Prefer parameterized queries over input validation for SQL.
+        This method is a last-resort guard only.
+        Rejects inputs containing common SQL metacharacters.
+        """
+        # Reject any input containing SQL metacharacters
+        dangerous_pattern = re.compile(
+            r"['\";\\]|--|\b(SELECT|INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|EXEC|UNION|CAST|CONVERT)\b",
+            re.IGNORECASE,
+        )
+        return not dangerous_pattern.search(user_input)
+
     def sanitize_xss(self, user_input: str) -> str:
-        """VULNERABLE: Incomplete XSS protection"""
-        sanitized = user_input
-        
-        # VULNERABILITY: Only removes exact matches
-        for pattern in self.xss_blacklist:
-            sanitized = sanitized.replace(pattern, '')
-        
-        # VULNERABILITY: Doesn't handle all XSS vectors
-        return sanitized
-    
-    def validate_email_weak(self, email: str) -> bool:
-        """VULNERABLE: Weak email validation"""
-        # VULNERABILITY: Overly permissive regex
-        pattern = r'.*@.*\..*'
-        return re.match(pattern, email) is not None
-    
+        """Escape HTML special characters to prevent XSS"""
+        return html.escape(user_input, quote=True)
+
+    def validate_email(self, email: str) -> bool:
+        """Validate email using a strict RFC-compliant pattern"""
+        pattern = r'^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$'
+        return bool(re.match(pattern, email)) and len(email) <= 254
+
     def validate_file_upload(self, filename: str) -> bool:
-        """VULNERABLE: File upload validation bypass"""
-        # VULNERABILITY: Only checks extension, not content
-        allowed_extensions = ['.jpg', '.png', '.gif', '.pdf', '.txt']
-        
-        # VULNERABILITY: Case-sensitive check
-        for ext in allowed_extensions:
-            if filename.endswith(ext):
-                return True
-        
-        return False
-    
+        """Validate file upload using a case-insensitive whitelist of extensions"""
+        if not filename or '.' not in filename:
+            return False
+        # Reject double-extension tricks (e.g., "shell.php.jpg")
+        parts = filename.lower().split('.')
+        if len(parts) > 2:
+            return False
+        ext = '.' + parts[-1]
+        return ext in _ALLOWED_EXTENSIONS
+
     def sanitize_path(self, path: str) -> str:
-        """VULNERABLE: Path traversal not fully prevented"""
-        # VULNERABILITY: Incomplete path traversal protection
-        sanitized = path.replace('../', '').replace('..\\', '')
-        
-        # VULNERABILITY: Doesn't handle encoded traversal
+        """
+        Sanitize a path component.
+        Prefer using os.path.realpath + prefix check instead of this method.
+        """
+        # Remove any path traversal sequences, including encoded forms
+        sanitized = re.sub(r'\.\.[\\/]', '', path)
+        sanitized = re.sub(r'%2e%2e[%2f%5c]', '', sanitized, flags=re.IGNORECASE)
+        # Strip leading slashes to prevent absolute path injection
+        sanitized = sanitized.lstrip('/\\')
         return sanitized

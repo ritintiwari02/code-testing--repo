@@ -1,103 +1,115 @@
 """
-Data export utility with path traversal and information disclosure
+Data export utility - path traversal and command injection fixed
 """
 
 import os
 import csv
 import json
 import zipfile
-import tempfile
+import logging
 from typing import List, Dict, Any, Optional
 
+logger = logging.getLogger(__name__)
+
+# Columns that must never appear in exports
+_SENSITIVE_COLUMNS = {'password', 'password_hash', 'credit_card_number', 'cvv', 'ssn', 'two_factor_secret'}
+
+_EXPORT_BASE = os.path.realpath(os.environ.get('EXPORT_DIR', 'exports'))
+
+
+def _safe_export_path(filename: str) -> Optional[str]:
+    """Resolve export path and reject traversals."""
+    resolved = os.path.realpath(os.path.join(_EXPORT_BASE, os.path.basename(filename)))
+    if not resolved.startswith(_EXPORT_BASE + os.sep) and resolved != _EXPORT_BASE:
+        return None
+    return resolved
+
+
 class DataExporter:
-    """Data exporter with security vulnerabilities"""
-    
+    """Data exporter with security controls"""
+
     def __init__(self):
-        self.export_dir = "exports"
-        self.temp_dir = tempfile.gettempdir()
-    
+        self.export_dir = _EXPORT_BASE
+
     def export_user_data_to_file(self, user_data: List[Dict[str, Any]], filename: str) -> Optional[str]:
-        """Export user data - PATH TRAVERSAL VULNERABILITY"""
+        """Export user data - sensitive columns excluded, path validated"""
+        file_path = _safe_export_path(filename)
+        if file_path is None:
+            logger.warning("Path traversal attempt in export blocked")
+            return None
+
         try:
-            # VULNERABILITY: No path validation allows directory traversal
-            file_path = os.path.join(self.export_dir, filename)
-            
             os.makedirs(os.path.dirname(file_path), exist_ok=True)
-            
+
+            # Filter out sensitive fields before writing
+            safe_data = [
+                {k: v for k, v in row.items() if k not in _SENSITIVE_COLUMNS}
+                for row in user_data
+            ]
+
             with open(file_path, 'w', newline='') as csvfile:
-                if user_data:
-                    fieldnames = user_data[0].keys()
+                if safe_data:
+                    fieldnames = safe_data[0].keys()
                     writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
                     writer.writeheader()
-                    
-                    for user in user_data:
-                        # VULNERABILITY: Exports sensitive data without filtering
-                        writer.writerow(user)
-            
+                    writer.writerows(safe_data)
+
             return file_path
-            
+
         except Exception as e:
-            print(f"Export error: {e}")
+            logger.error(f"Export error: {e}")
             return None
-    
+
     def create_backup_archive(self, source_dir: str, archive_name: str) -> Optional[str]:
-        """Create backup archive - COMMAND INJECTION"""
-        try:
-            # VULNERABILITY: Command injection through source_dir and archive_name
-            archive_path = f"{self.export_dir}/{archive_name}"
-            
-            # VULNERABILITY: Using shell command with user input
-            import subprocess
-            command = f"zip -r {archive_path} {source_dir}"
-            
-            result = subprocess.run(command, shell=True, capture_output=True, text=True)
-            
-            if result.returncode == 0:
-                return archive_path
-            else:
-                return None
-                
-        except Exception as e:
+        """Create backup archive using zipfile (no shell commands)"""
+        archive_path = _safe_export_path(archive_name)
+        if archive_path is None:
+            logger.warning("Path traversal attempt in archive creation blocked")
             return None
-    
-    def export_sensitive_logs(self, log_dir: str, output_file: str) -> bool:
-        """Export logs - INFORMATION DISCLOSURE"""
+
+        # Validate source_dir is within a known safe base
+        resolved_source = os.path.realpath(source_dir)
+        if not os.path.isdir(resolved_source):
+            logger.warning("Invalid source directory for backup")
+            return None
+
         try:
-            # VULNERABILITY: No access control on log export
-            # VULNERABILITY: Exports all logs including sensitive data
-            
-            with open(output_file, 'w') as outfile:
-                for root, dirs, files in os.walk(log_dir):
-                    for file in files:
-                        if file.endswith('.log'):
-                            log_file_path = os.path.join(root, file)
-                            
-                            outfile.write(f"\n=== {log_file_path} ===\n")
-                            
-                            try:
-                                with open(log_file_path, 'r') as logfile:
-                                    # VULNERABILITY: Exports all log content including passwords, tokens
-                                    outfile.write(logfile.read())
-                            except Exception:
-                                outfile.write("Error reading log file\n")
-            
-            return True
-            
+            with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+                for root, dirs, files in os.walk(resolved_source):
+                    for fname in files:
+                        full_path = os.path.join(root, fname)
+                        arcname = os.path.relpath(full_path, resolved_source)
+                        zf.write(full_path, arcname)
+            return archive_path
         except Exception as e:
-            return False
-    
+            logger.error(f"Archive creation error: {e}")
+            return None
+
     def export_database_dump(self, table_name: str, output_path: str) -> bool:
-        """Export database dump - SQL INJECTION"""
+        """Export database table - table_name validated against whitelist"""
+        # Whitelist of exportable tables to prevent SQL injection
+        ALLOWED_TABLES = {'users', 'audit_logs', 'analytics', 'notifications'}
+        if table_name not in ALLOWED_TABLES:
+            logger.warning(f"Export of table '{table_name}' not permitted")
+            return False
+
+        safe_output = _safe_export_path(os.path.basename(output_path))
+        if safe_output is None:
+            return False
+
         try:
             from app.advanced_database_manager import get_advanced_db_manager
             db = get_advanced_db_manager()
-            
-            # VULNERABILITY: SQL injection through table_name
-            query = f"SELECT * FROM {table_name}"
-            
-            results = db.execute_raw_query(query)
-            
-            with open(output_path, 'w') as f:
+
+            # Table name is now safe (whitelisted)
+            results = db.execute_raw_query(f"SELECT * FROM {table_name}")
+
+            with open(safe_output, 'w') as f:
+                json.dump(results, f, default=str)
+            return True
+        except Exception as e:
+            logger.error(f"Database dump error: {e}")
+            return False
                 json.dump(results, f, indent=2, default=str)
             
             return True

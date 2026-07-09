@@ -765,22 +765,25 @@ class AdvancedDatabaseManager:
             logger.error(f"Error searching users: {e}")
             return []
     
-    def search_users_vulnerable(self, query: str) -> List[Dict[str, Any]]:
-        """VULNERABLE: Search users - SQL injection vulnerability"""
+    def search_users(self, query: str) -> List[Dict[str, Any]]:
+        """Search users safely using parameterized queries"""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
-                # CRITICAL VULNERABILITY: String interpolation allows SQL injection
-                sql_query = f"""
-                    SELECT id, username, email, role, created_at, salary, department 
-                    FROM users 
-                    WHERE username LIKE '%{query}%' 
-                    OR email LIKE '%{query}%'
-                    OR department LIKE '%{query}%'
-                """
-                cursor.execute(sql_query)
+                # Parameterized query - no string interpolation
+                like_param = f"%{query}%"
+                cursor.execute(
+                    """
+                    SELECT id, username, email, role, created_at, department
+                    FROM users
+                    WHERE username LIKE ?
+                    OR email LIKE ?
+                    OR department LIKE ?
+                    """,
+                    (like_param, like_param, like_param),
+                )
                 return [dict(row) for row in cursor.fetchall()]
-                
+
         except Exception as e:
             logger.error(f"Error searching users: {e}")
             return []

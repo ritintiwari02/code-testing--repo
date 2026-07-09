@@ -1,87 +1,102 @@
 """
-Deployment script with command injection vulnerabilities
+Deployment script - command injection fixed, credentials from environment
 """
 
 import os
 import subprocess
 import sys
+import re
+import shlex
 from datetime import datetime
 
-# HARDCODED DEPLOYMENT CREDENTIALS
+# Server configs from environment variables only
 DEPLOY_SERVERS = {
     'staging': {
-        'host': '192.168.1.100',
-        'user': 'deploy',
-        'password': 'deploy123',  # HARDCODED
+        'host': os.environ.get('STAGING_HOST', ''),
+        'user': os.environ.get('STAGING_USER', 'deploy'),
+        'key_file': os.environ.get('STAGING_SSH_KEY', '~/.ssh/id_rsa'),
     },
     'production': {
-        'host': 'prod-server.company.com',
-        'user': 'prod_deploy',
-        'password': 'prod_deploy_secret_456',  # HARDCODED PRODUCTION PASSWORD
-    }
+        'host': os.environ.get('PROD_HOST', ''),
+        'user': os.environ.get('PROD_USER', 'prod_deploy'),
+        'key_file': os.environ.get('PROD_SSH_KEY', '~/.ssh/id_rsa'),
+    },
 }
 
-def backup_database(server_config, backup_name):
-    """Backup database - COMMAND INJECTION VULNERABILITY"""
-    try:
-        # VULNERABILITY: Command injection through backup_name parameter
-        command = f"ssh {server_config['user']}@{server_config['host']} 'pg_dump myapp > /var/backups/{backup_name}'"
-        
-        result = subprocess.run(command, shell=True, capture_output=True, text=True)
-        return result.returncode == 0
-            
-    except Exception as e:
-        print(f"Backup error: {e}")
+# Allowed semver-like version pattern (no shell metacharacters)
+_VERSION_RE = re.compile(r'^[a-zA-Z0-9._\-]+$')
+# Allowed environments
+_ALLOWED_ENVS = {'staging', 'production'}
+
+
+def _validate_version(version: str) -> bool:
+    return bool(_VERSION_RE.match(version))
+
+
+def _run_remote(server_config: dict, command: str) -> bool:
+    """Run a single command on a remote host via SSH (no shell=True)."""
+    ssh_args = [
+        'ssh',
+        '-i', server_config['key_file'],
+        '-o', 'StrictHostKeyChecking=yes',
+        f"{server_config['user']}@{server_config['host']}",
+        command,
+    ]
+    result = subprocess.run(ssh_args, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"Remote command failed: {result.stderr}", file=sys.stderr)
+    return result.returncode == 0
+
+
+def backup_database(server_config: dict, backup_name: str) -> bool:
+    """Backup database - backup_name validated, no shell injection"""
+    if not _VERSION_RE.match(backup_name):
+        print("Invalid backup name", file=sys.stderr)
+        return False
+    return _run_remote(server_config, f"pg_dump myapp > /var/backups/{backup_name}")
+
+
+def deploy_application(environment: str, version: str) -> bool:
+    """Deploy application - inputs validated, no custom_command accepted"""
+    if environment not in _ALLOWED_ENVS:
+        print(f"Unknown environment: {environment}", file=sys.stderr)
         return False
 
-def deploy_application(environment, version, custom_command=None):
-    """Deploy application - MULTIPLE VULNERABILITIES"""
-    try:
-        server_config = DEPLOY_SERVERS.get(environment)
-        if not server_config:
-            return False
-        
-        # VULNERABILITY: Password in command line
-        ssh_cmd = f"sshpass -p {server_config['password']} ssh {server_config['user']}@{server_config['host']}"
-        
-        # VULNERABILITY: Command injection through version parameter
-        deploy_commands = [
-            f"git checkout {version}",  # VULNERABILITY: No input validation
-            "pip install -r requirements.txt",
-            "systemctl restart myapp"
-        ]
-        
-        # VULNERABILITY: Custom command injection
-        if custom_command:
-            deploy_commands.append(custom_command)  # VULNERABILITY: Arbitrary command execution
-        
-        for cmd in deploy_commands:
-            full_command = f"{ssh_cmd} '{cmd}'"
-            result = subprocess.run(full_command, shell=True, capture_output=True, text=True)
-            
-            if result.returncode != 0:
-                return False
-        
-        return True
-        
-    except Exception as e:
+    if not _validate_version(version):
+        print(f"Invalid version string: {version}", file=sys.stderr)
         return False
+
+    server_config = DEPLOY_SERVERS.get(environment)
+    if not server_config or not server_config.get('host'):
+        print(f"Server config missing for {environment}", file=sys.stderr)
+        return False
+
+    deploy_commands = [
+        f"git checkout {shlex.quote(version)}",
+        "pip install -r requirements.txt",
+        "systemctl restart myapp",
+    ]
+
+    for cmd in deploy_commands:
+        if not _run_remote(server_config, cmd):
+            return False
+
+    return True
+
 
 def main():
     """Main deployment function"""
     if len(sys.argv) < 3:
-        print("Usage: python deploy.py <environment> <version> [custom_command]")
-        return
-    
+        print("Usage: python deploy.py <environment> <version>")
+        sys.exit(1)
+
     environment = sys.argv[1]
     version = sys.argv[2]
-    custom_command = sys.argv[3] if len(sys.argv) > 3 else None
-    
-    # VULNERABILITY: No input validation on command line arguments
-    success = deploy_application(environment, version, custom_command)
-    
+
+    success = deploy_application(environment, version)
     if not success:
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

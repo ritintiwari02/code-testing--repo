@@ -1,87 +1,78 @@
 """
-Deserialization utilities with unsafe pickle usage
+Safe deserialization utilities - pickle replaced with JSON, yaml.safe_load used
 """
 
-import pickle
-import base64
 import json
 import yaml
+import logging
 from typing import Any, Optional
 
-class UnsafeDeserializer:
-    """Deserializer with multiple unsafe deserialization vulnerabilities"""
-    
+logger = logging.getLogger(__name__)
+
+
+class SafeDeserializer:
+    """Deserializer using only safe formats (JSON, YAML safe loader)"""
+
     def __init__(self):
         self.cache = {}
-    
-    def deserialize_pickle_unsafe(self, serialized_data: str) -> Optional[Any]:
-        """Deserialize pickle data - ARBITRARY CODE EXECUTION"""
+
+    def deserialize_json(self, json_content: str) -> Optional[Any]:
+        """Deserialize JSON data safely"""
         try:
-            # VULNERABILITY: pickle.loads allows arbitrary code execution
-            decoded_data = base64.b64decode(serialized_data)
-            return pickle.loads(decoded_data)
-            
-        except Exception as e:
-            print(f"Pickle deserialization error: {e}")
-            return None
-    
-    def deserialize_yaml_unsafe(self, yaml_content: str) -> Optional[Any]:
-        """Deserialize YAML - ARBITRARY CODE EXECUTION"""
-        try:
-            # VULNERABILITY: yaml.load without safe loader
-            return yaml.load(yaml_content, Loader=yaml.Loader)
-            
-        except Exception as e:
-            print(f"YAML deserialization error: {e}")
-            return None
-    
-    def load_user_session(self, session_data: str) -> Optional[dict]:
-        """Load user session from serialized data"""
-        try:
-            # VULNERABILITY: Unsafe deserialization of session data
-            return self.deserialize_pickle_unsafe(session_data)
-            
-        except Exception as e:
-            return None
-    
-    def process_uploaded_config(self, config_content: str, file_type: str) -> Optional[dict]:
-        """Process uploaded configuration file"""
-        try:
-            if file_type == 'yaml':
-                # VULNERABILITY: Unsafe YAML loading
-                return self.deserialize_yaml_unsafe(config_content)
-            elif file_type == 'pickle':
-                # VULNERABILITY: Unsafe pickle loading
-                return self.deserialize_pickle_unsafe(config_content)
-            elif file_type == 'json':
-                return json.loads(config_content)
-            else:
-                return None
-                
-        except Exception as e:
-            return None
-    
-    def cache_object(self, key: str, obj: Any) -> bool:
-        """Cache object using pickle"""
-        try:
-            # VULNERABILITY: Stores potentially malicious objects
-            serialized = base64.b64encode(pickle.dumps(obj)).decode()
-            self.cache[key] = serialized
-            return True
-            
-        except Exception as e:
-            return False
-    
-    def get_cached_object(self, key: str) -> Optional[Any]:
-        """Get cached object"""
-        try:
-            if key in self.cache:
-                # VULNERABILITY: Deserializes cached objects unsafely
-                return self.deserialize_pickle_unsafe(self.cache[key])
-            return None
-            
-        except Exception as e:
+            return json.loads(json_content)
+        except (json.JSONDecodeError, ValueError) as e:
+            logger.error("JSON deserialization error")
             return None
 
+    def deserialize_yaml_safe(self, yaml_content: str) -> Optional[Any]:
+        """Deserialize YAML using the safe loader (no arbitrary code execution)"""
+        try:
+            return yaml.safe_load(yaml_content)
+        except yaml.YAMLError as e:
+            logger.error("YAML deserialization error")
+            return None
+
+    def load_user_session(self, session_data: str) -> Optional[dict]:
+        """Load user session from JSON-serialized data"""
+        try:
+            result = self.deserialize_json(session_data)
+            if not isinstance(result, dict):
+                return None
+            return result
+        except Exception:
+            return None
+
+    def process_uploaded_config(self, config_content: str, file_type: str) -> Optional[dict]:
+        """Process uploaded configuration file using safe loaders only"""
+        try:
+            if file_type == 'yaml':
+                return self.deserialize_yaml_safe(config_content)
+            elif file_type == 'json':
+                return self.deserialize_json(config_content)
+            else:
+                logger.warning(f"Unsupported config file type: {file_type}")
+                return None
+        except Exception:
+            return None
+
+    def cache_object(self, key: str, obj: Any) -> bool:
+        """Cache a JSON-serializable object"""
+        try:
+            self.cache[key] = json.dumps(obj, default=str)
+            return True
+        except (TypeError, ValueError):
+            logger.error("Failed to cache object: not JSON-serializable")
+            return False
+
+    def get_cached_object(self, key: str) -> Optional[Any]:
+        """Retrieve a cached object"""
+        try:
+            if key in self.cache:
+                return json.loads(self.cache[key])
+            return None
+        except (json.JSONDecodeError, ValueError):
+            return None
+
+
 # Global deserializer
-unsafe_deserializer = UnsafeDeserializer()
+safe_deserializer = SafeDeserializer()

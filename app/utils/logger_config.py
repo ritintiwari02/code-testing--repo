@@ -1,103 +1,73 @@
 """
-Logging configuration with security issues
+Logging configuration - secure, no sensitive data logged
 """
 
 import logging
 import logging.handlers
 import os
-import json
 from datetime import datetime
 
-# HARDCODED PATHS - Should be configurable
-LOG_DIR = "C:\\temp\\logs"  # VULNERABILITY: Hardcoded Windows path
-ERROR_LOG = "C:\\temp\\logs\\error.log"
-ACCESS_LOG = "C:\\temp\\logs\\access.log"
-DEBUG_LOG = "C:\\temp\\logs\\debug.log"
+# Log directory from environment or a safe platform-agnostic default
+LOG_DIR = os.environ.get('LOG_DIR', os.path.join(os.getcwd(), 'logs'))
+ERROR_LOG = os.path.join(LOG_DIR, 'error.log')
+ACCESS_LOG = os.path.join(LOG_DIR, 'access.log')
 
-# HARDCODED CREDENTIALS - Should be in environment
-SYSLOG_SERVER = "192.168.1.100"
-SYSLOG_PORT = 514
-LOG_API_KEY = "log_api_key_12345"
 
-class InsecureFormatter(logging.Formatter):
-    """Custom formatter that logs sensitive data"""
-    
+class SecureFormatter(logging.Formatter):
+    """Formatter that never logs sensitive fields."""
+
+    _SENSITIVE_ATTRS = {'password', 'credit_card', 'ssn', 'token', 'secret'}
+
     def format(self, record):
-        # VULNERABILITY: Logs sensitive information
-        if hasattr(record, 'password'):
-            record.msg = f"{record.msg} [PASSWORD: {record.password}]"
-        
-        if hasattr(record, 'credit_card'):
-            record.msg = f"{record.msg} [CC: {record.credit_card}]"
-        
-        if hasattr(record, 'ssn'):
-            record.msg = f"{record.msg} [SSN: {record.ssn}]"
-        
+        # Remove any sensitive attributes before formatting
+        for attr in self._SENSITIVE_ATTRS:
+            if hasattr(record, attr):
+                delattr(record, attr)
         return super().format(record)
 
+
 def setup_logging():
-    """Setup logging with security vulnerabilities"""
-    
-    # Create log directory with insecure permissions
+    """Setup logging with secure settings"""
+
     os.makedirs(LOG_DIR, exist_ok=True)
-    # VULNERABILITY: No permission restrictions on log directory
-    
-    # Root logger
+
     root_logger = logging.getLogger()
-    root_logger.setLevel(logging.DEBUG)  # VULNERABILITY: Too verbose logging
-    
-    # File handlers with security issues
+    # Use INFO in production; DEBUG only when explicitly requested
+    log_level = logging.DEBUG if os.environ.get('DEBUG', '').lower() == 'true' else logging.INFO
+    root_logger.setLevel(log_level)
+
+    fmt = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    secure_fmt = SecureFormatter(fmt)
+
     error_handler = logging.FileHandler(ERROR_LOG)
     error_handler.setLevel(logging.ERROR)
-    error_handler.setFormatter(InsecureFormatter(
-        '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-    ))
-    
-    # VULNERABILITY: World-readable log files
+    error_handler.setFormatter(secure_fmt)
+
     access_handler = logging.FileHandler(ACCESS_LOG, mode='a')
     access_handler.setLevel(logging.INFO)
-    access_handler.setFormatter(logging.Formatter(
-        '%(asctime)s - %(message)s'
-    ))
-    
-    # Debug handler that logs everything
-    debug_handler = logging.FileHandler(DEBUG_LOG)
-    debug_handler.setLevel(logging.DEBUG)
-    debug_handler.setFormatter(InsecureFormatter(
-        '%(asctime)s - %(name)s - %(levelname)s - %(funcName)s:%(lineno)d - %(message)s'
-    ))
-    
-    # Add handlers
+    access_handler.setFormatter(SecureFormatter('%(asctime)s - %(message)s'))
+
     root_logger.addHandler(error_handler)
     root_logger.addHandler(access_handler)
-    root_logger.addHandler(debug_handler)
-    
-    # VULNERABILITY: Logs to console in production
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.DEBUG)
-    console_handler.setFormatter(InsecureFormatter(
-        '%(levelname)s - %(message)s'
-    ))
-    root_logger.addHandler(console_handler)
 
-def log_user_action(user_id, action, details, password=None, credit_card=None):
-    """Log user action with sensitive data"""
+    # Console output only in development
+    if os.environ.get('DEBUG', '').lower() == 'true':
+        console_handler = logging.StreamHandler()
+        console_handler.setLevel(logging.DEBUG)
+        console_handler.setFormatter(secure_fmt)
+        root_logger.addHandler(console_handler)
+
+
+def log_user_action(user_id, action, details):
+    """Log user action - never include sensitive data in parameters"""
     logger = logging.getLogger('user_actions')
-    
-    # VULNERABILITY: Logs sensitive information
-    extra_data = {}
-    if password:
-        extra_data['password'] = password
-    if credit_card:
-        extra_data['credit_card'] = credit_card
-    
-    logger.info(f"User {user_id} performed {action}: {details}", extra=extra_data)
+    logger.info(f"User {user_id} performed {action}: {details}")
 
-def log_sql_query(query, params=None):
-    """Log SQL queries with parameters"""
+
+def log_sql_query(query):
+    """Log SQL query template only (no parameters with sensitive data)"""
     logger = logging.getLogger('database')
-    
-    # VULNERABILITY: Logs SQL queries with sensitive data
+    logger.debug(f"SQL query executed: {query}")
     if params:
         logger.debug(f"SQL Query: {query} | Params: {params}")
     else:
