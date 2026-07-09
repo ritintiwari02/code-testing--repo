@@ -1,7 +1,10 @@
 """
-Admin routes with hardcoded secrets
+Admin routes - secrets loaded from environment variables.
 """
 
+import os
+import hmac
+import hashlib
 from flask import Blueprint, request, jsonify, session
 import jwt
 import requests
@@ -10,91 +13,116 @@ import logging
 logger = logging.getLogger(__name__)
 admin_bp = Blueprint('admin', __name__, url_prefix='/api/admin')
 
-# HARDCODED SECRETS - Should be in environment variables
-JWT_SECRET = "super_secret_jwt_key_12345"
-API_KEY = "sk-1234567890abcdef"
-DATABASE_URL = "postgresql://admin:password123@localhost:5432/myapp"
-WEBHOOK_SECRET = "webhook_secret_abc123"
+# All secrets must be provided via environment variables.
+JWT_SECRET = os.environ.get('JWT_SECRET', '')
+API_KEY = os.environ.get('EXTERNAL_API_KEY', '')
+WEBHOOK_SECRET = os.environ.get('WEBHOOK_SECRET', '')
+
+
+def _require_admin():
+    """Return a 403 response if the current session is not an admin, else None."""
+    role = session.get('role')
+    if role != 'admin':
+        return jsonify({'error': 'Admin access required'}), 403
+    return None
+
 
 @admin_bp.route('/dashboard', methods=['GET'])
 def admin_dashboard():
-    """Admin dashboard with hardcoded authentication"""
+    """Admin dashboard."""
     try:
-        # HARDCODED: Should check proper admin role
-        if session.get('username') != 'admin':
-            return jsonify({'error': 'Admin access required'}), 403
-        
-        # HARDCODED: Database connection string
+        denied = _require_admin()
+        if denied:
+            return denied
+
         stats = {
-            'database_url': DATABASE_URL,  # EXPOSED SECRET
             'total_users': 150,
-            'active_sessions': 23
+            'active_sessions': 23,
         }
-        
+        # Never expose internal connection strings or secrets in API responses.
         return jsonify(stats), 200
-        
+
     except Exception as e:
-        logger.error(f"Dashboard error: {e}")
+        logger.error("Dashboard error: %s", e)
         return jsonify({'error': 'Internal server error'}), 500
+
 
 @admin_bp.route('/generate-token', methods=['POST'])
 def generate_admin_token():
-    """Generate JWT token with hardcoded secret"""
+    """Generate JWT token using the secret from the environment."""
     try:
+        denied = _require_admin()
+        if denied:
+            return denied
+
+        if not JWT_SECRET:
+            logger.error("JWT_SECRET environment variable is not set")
+            return jsonify({'error': 'Server configuration error'}), 500
+
         data = request.get_json()
-        user_id = data.get('user_id')
-        
-        # HARDCODED: JWT secret key
+        if not data or 'user_id' not in data:
+            return jsonify({'error': 'user_id is required'}), 400
+
+        user_id = data['user_id']
         token = jwt.encode(
-            {'user_id': user_id, 'role': 'admin'}, 
-            JWT_SECRET,  # EXPOSED SECRET
-            algorithm='HS256'
+            {'user_id': user_id, 'role': 'admin'},
+            JWT_SECRET,
+            algorithm='HS256',
         )
-        
         return jsonify({'token': token}), 200
-        
+
     except Exception as e:
-        logger.error(f"Token generation error: {e}")
+        logger.error("Token generation error: %s", e)
         return jsonify({'error': 'Internal server error'}), 500
+
 
 @admin_bp.route('/external-api', methods=['POST'])
 def call_external_api():
-    """Call external API with hardcoded key"""
+    """Call external API using the key from the environment."""
     try:
+        denied = _require_admin()
+        if denied:
+            return denied
+
+        if not API_KEY:
+            logger.error("EXTERNAL_API_KEY environment variable is not set")
+            return jsonify({'error': 'Server configuration error'}), 500
+
         data = request.get_json()
-        
-        # HARDCODED: API key in source code
         headers = {
-            'Authorization': f'Bearer {API_KEY}',  # EXPOSED SECRET
-            'Content-Type': 'application/json'
+            'Authorization': f'Bearer {API_KEY}',
+            'Content-Type': 'application/json',
         }
-        
         response = requests.post(
             'https://api.external-service.com/data',
             json=data,
-            headers=headers
+            headers=headers,
+            timeout=10,
         )
-        
         return jsonify(response.json()), response.status_code
-        
+
     except Exception as e:
-        logger.error(f"External API error: {e}")
+        logger.error("External API error: %s", e)
         return jsonify({'error': 'Internal server error'}), 500
+
 
 @admin_bp.route('/webhook', methods=['POST'])
 def handle_webhook():
-    """Handle webhook with hardcoded secret validation"""
+    """Handle webhook - validate secret using constant-time comparison."""
     try:
-        # HARDCODED: Webhook secret
-        provided_secret = request.headers.get('X-Webhook-Secret')
-        if provided_secret != WEBHOOK_SECRET:  # EXPOSED SECRET
+        if not WEBHOOK_SECRET:
+            logger.error("WEBHOOK_SECRET environment variable is not set")
+            return jsonify({'error': 'Server configuration error'}), 500
+
+        provided_secret = request.headers.get('X-Webhook-Secret', '')
+        # Use hmac.compare_digest to prevent timing attacks.
+        if not hmac.compare_digest(provided_secret, WEBHOOK_SECRET):
             return jsonify({'error': 'Invalid webhook secret'}), 401
-        
+
         data = request.get_json()
-        logger.info(f"Webhook received: {data}")
-        
+        logger.info("Webhook received (keys: %s)", list(data.keys()) if data else [])
         return jsonify({'status': 'processed'}), 200
-        
+
     except Exception as e:
-        logger.error(f"Webhook error: {e}")
+        logger.error("Webhook error: %s", e)
         return jsonify({'error': 'Internal server error'}), 500

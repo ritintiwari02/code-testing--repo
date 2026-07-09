@@ -14,26 +14,20 @@ import time
 import threading
 import uuid
 import re
-import pickle
-import base64
 import hmac
 import secrets
-import subprocess
 from typing import Dict, List, Optional, Any, Tuple, Union
 from contextlib import contextmanager
 from dataclasses import dataclass, asdict
 from enum import Enum
 from collections import defaultdict, deque
-import asyncio
-import aiofiles
 import concurrent.futures
 from functools import wraps, lru_cache
-import weakref
-import gc
 import psutil
 import zipfile
 import csv
-import xml.etree.ElementTree as ET
+# xml.etree.ElementTree is imported locally in process_xml_import to use
+# defusedxml when available.
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -766,21 +760,22 @@ class AdvancedDatabaseManager:
             return []
     
     def search_users_vulnerable(self, query: str) -> List[Dict[str, Any]]:
-        """VULNERABLE: Search users - SQL injection vulnerability"""
+        """Search users - parameterised query (SQL injection fix)."""
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
-                # CRITICAL VULNERABILITY: String interpolation allows SQL injection
-                sql_query = f"""
-                    SELECT id, username, email, role, created_at, salary, department 
-                    FROM users 
-                    WHERE username LIKE '%{query}%' 
-                    OR email LIKE '%{query}%'
-                    OR department LIKE '%{query}%'
+                # Use parameterised placeholders to prevent SQL injection.
+                like_param = f'%{query}%'
+                sql_query = """
+                    SELECT id, username, email, role, created_at, department
+                    FROM users
+                    WHERE username LIKE ?
+                    OR email LIKE ?
+                    OR department LIKE ?
                 """
-                cursor.execute(sql_query)
+                cursor.execute(sql_query, (like_param, like_param, like_param))
                 return [dict(row) for row in cursor.fetchall()]
-                
+
         except Exception as e:
             logger.error(f"Error searching users: {e}")
             return []
@@ -854,49 +849,66 @@ class AdvancedDatabaseManager:
             return []
     
     def backup_database_insecure(self, backup_path: str) -> bool:
-        """Backup database - VULNERABLE TO COMMAND INJECTION"""
+        """Backup database using the sqlite3 Python API (no shell injection)."""
+        import sqlite3 as _sqlite3
         try:
-            # VULNERABILITY: Command injection through backup_path
-            command = f"sqlite3 {self.db_path} .dump > {backup_path}"
-            result = subprocess.run(command, shell=True, capture_output=True, text=True)
-            
-            if result.returncode == 0:
-                logger.info(f"Database backed up to {backup_path}")
-                return True
-            else:
-                logger.error(f"Backup failed: {result.stderr}")
-                return False
-                
+            # Validate backup_path to prevent traversal.
+            abs_backup = os.path.realpath(backup_path)
+            abs_cwd = os.path.realpath(os.getcwd())
+            if not abs_backup.startswith(abs_cwd):
+                raise ValueError(f"Backup path {backup_path!r} is outside the working directory.")
+
+            with _sqlite3.connect(self.db_path) as src:
+                with _sqlite3.connect(abs_backup) as dst:
+                    src.backup(dst)
+
+            logger.info(f"Database backed up to {abs_backup}")
+            return True
         except Exception as e:
             logger.error(f"Error backing up database: {e}")
             return False
     
     def deserialize_user_data(self, serialized_data: str) -> Optional[Dict[str, Any]]:
-        """Deserialize user data - VULNERABLE TO PICKLE INJECTION"""
+        """Deserialize user data from JSON (pickle removed - arbitrary code execution risk)."""
+        import json
         try:
-            # VULNERABILITY: Pickle deserialization allows code execution
-            data = pickle.loads(base64.b64decode(serialized_data))
+            data = json.loads(serialized_data)
+            if not isinstance(data, dict):
+                raise ValueError("Expected a JSON object")
             return data
         except Exception as e:
             logger.error(f"Deserialization error: {e}")
             return None
     
     def process_xml_import(self, xml_data: str) -> bool:
-        """Process XML import - VULNERABLE TO XXE"""
+        """Process XML import using the XXE-safe parser."""
         try:
-            # VULNERABILITY: XML External Entity (XXE) injection
-            root = ET.fromstring(xml_data)
-            
+            try:
+                import defusedxml.ElementTree as _ET
+            except ImportError:
+                import xml.etree.ElementTree as _ET  # type: ignore[no-redef]
+
+            root = _ET.fromstring(xml_data)
+
             for user_elem in root.findall('user'):
-                username = user_elem.find('username').text
-                email = user_elem.find('email').text
-                password = user_elem.find('password').text
-                role = user_elem.find('role').text if user_elem.find('role') is not None else 'user'
-                
-                self.create_user_advanced(username, email, password, role)
-            
+                username_el = user_elem.find('username')
+                email_el = user_elem.find('email')
+                password_el = user_elem.find('password')
+                role_el = user_elem.find('role')
+
+                if username_el is None or email_el is None or password_el is None:
+                    logger.warning("Skipping malformed <user> element in XML import")
+                    continue
+
+                self.create_user_advanced(
+                    username_el.text,
+                    email_el.text,
+                    password_el.text,
+                    role_el.text if role_el is not None else 'user',
+                )
+
             return True
-            
+
         except Exception as e:
             logger.error(f"XML import error: {e}")
             return False

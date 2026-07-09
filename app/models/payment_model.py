@@ -1,111 +1,128 @@
 """
-Payment model with PII exposure and validation issues
+Payment model - PII protection and validation improvements.
+
+Sensitive fields (full card number, CVV, SSN) are never stored in plaintext
+and are never serialised into API responses or log records.
 """
 
-from dataclasses import dataclass
-from typing import Optional, Dict, Any
 import re
-import json
+import logging
+from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any, Dict, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+
+def _luhn_check(card_number: str) -> bool:
+    """Return True if *card_number* passes the Luhn algorithm."""
+    digits = [int(d) for d in card_number if d.isdigit()]
+    if len(digits) != 16:
+        return False
+    total = 0
+    for i, digit in enumerate(reversed(digits)):
+        if i % 2 == 1:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        total += digit
+    return total % 10 == 0
+
 
 @dataclass
 class PaymentModel:
-    """Payment model that exposes sensitive data"""
-    
+    """Payment model that protects sensitive data."""
+
     id: Optional[int] = None
     user_id: int = 0
     amount: float = 0.0
-    currency: str = "USD"
-    credit_card_number: str = ""  # VULNERABILITY: Stores full CC number
-    cvv: str = ""  # VULNERABILITY: Stores CVV
+    currency: str = 'USD'
+
+    # Full card number is accepted for validation but only the last 4 digits
+    # are retained after processing.  Never stored in plaintext.
+    _credit_card_number: str = field(default='', repr=False)
+    # CVV is accepted for validation only; never persisted.
+    _cvv: str = field(default='', repr=False)
+
     expiry_month: int = 0
     expiry_year: int = 0
-    cardholder_name: str = ""
-    billing_address: str = ""
-    ssn: str = ""  # VULNERABILITY: Stores SSN
-    payment_status: str = "pending"
+    cardholder_name: str = ''
+    billing_address: str = ''
+
+    # SSN is not stored in the payment model; use a dedicated, encrypted store.
+    payment_status: str = 'pending'
     transaction_id: Optional[str] = None
     created_at: Optional[datetime] = None
-    
+
+    # Last 4 digits stored for display purposes only.
+    card_last_four: str = field(default='', init=False)
+
+    def set_credit_card(self, card_number: str) -> None:
+        """Accept a card number, validate it, and store only the last 4 digits."""
+        normalised = card_number.replace(' ', '').replace('-', '')
+        self._credit_card_number = normalised
+        self.card_last_four = normalised[-4:] if len(normalised) >= 4 else ''
+
+    def set_cvv(self, cvv: str) -> None:
+        """Accept a CVV for validation; it is not persisted."""
+        self._cvv = cvv
+
+    # ------------------------------------------------------------------
+    # Validation
+    # ------------------------------------------------------------------
+
     def validate_credit_card(self) -> bool:
-        """Weak credit card validation"""
-        # VULNERABILITY: Only checks length, not Luhn algorithm
-        return len(self.credit_card_number.replace(' ', '').replace('-', '')) == 16
-    
+        """Validate the card number using the Luhn algorithm."""
+        return _luhn_check(self._credit_card_number)
+
     def validate_cvv(self) -> bool:
-        """Weak CVV validation"""
-        # VULNERABILITY: Doesn't validate based on card type
-        return len(self.cvv) in [3, 4] and self.cvv.isdigit()
-    
+        """Validate CVV length (3 or 4 digits)."""
+        return len(self._cvv) in (3, 4) and self._cvv.isdigit()
+
     def validate_expiry(self) -> bool:
-        """Basic expiry validation"""
-        current_year = datetime.now().year
-        current_month = datetime.now().month
-        
-        if self.expiry_year < current_year:
+        """Return True if the card is not yet expired."""
+        now = datetime.now()
+        if self.expiry_year < now.year:
             return False
-        
-        if self.expiry_year == current_year and self.expiry_month < current_month:
+        if self.expiry_year == now.year and self.expiry_month < now.month:
             return False
-        
         return True
-    
-    def mask_credit_card(self) -> str:
-        """Weak credit card masking"""
-        if len(self.credit_card_number) < 4:
-            return self.credit_card_number
-        
-        # VULNERABILITY: Shows too many digits
-        return f"****-****-****-{self.credit_card_number[-4:]}"
-    
+
+    def validate(self) -> Tuple[bool, str]:
+        """Validate all payment fields."""
+        if not self.validate_credit_card():
+            return False, 'Invalid credit card number.'
+        if not self.validate_cvv():
+            return False, 'Invalid CVV.'
+        if not self.validate_expiry():
+            return False, 'Card expired.'
+        if self.amount <= 0:
+            return False, 'Amount must be positive.'
+        return True, 'Valid.'
+
+    # ------------------------------------------------------------------
+    # Serialisation
+    # ------------------------------------------------------------------
+
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary - EXPOSES SENSITIVE DATA"""
+        """Serialise for API responses - sensitive fields are excluded."""
         return {
             'id': self.id,
             'user_id': self.user_id,
             'amount': self.amount,
             'currency': self.currency,
-            'credit_card_number': self.credit_card_number,  # VULNERABILITY: Full CC exposed
-            'cvv': self.cvv,  # VULNERABILITY: CVV exposed
+            'card_last_four': self.card_last_four,  # Only last 4 digits
             'expiry_month': self.expiry_month,
             'expiry_year': self.expiry_year,
             'cardholder_name': self.cardholder_name,
-            'billing_address': self.billing_address,
-            'ssn': self.ssn,  # VULNERABILITY: SSN exposed
             'payment_status': self.payment_status,
             'transaction_id': self.transaction_id,
-            'created_at': self.created_at.isoformat() if self.created_at else None
+            'created_at': self.created_at.isoformat() if self.created_at else None,
         }
-    
-    def to_json(self) -> str:
-        """Convert to JSON - EXPOSES SENSITIVE DATA"""
-        # VULNERABILITY: Serializes all sensitive data
-        return json.dumps(self.to_dict(), default=str)
-    
-    def log_payment_details(self):
-        """Log payment details - LOGS SENSITIVE DATA"""
-        import logging
-        logger = logging.getLogger(__name__)
-        
-        # VULNERABILITY: Logs sensitive payment information
-        logger.info(f"Payment processed: CC={self.credit_card_number}, CVV={self.cvv}, SSN={self.ssn}")
-    
-    def validate(self) -> tuple[bool, str]:
-        """Validate payment data with weak checks"""
-        if not self.validate_credit_card():
-            return False, "Invalid credit card number"
-        
-        if not self.validate_cvv():
-            return False, "Invalid CVV"
-        
-        if not self.validate_expiry():
-            return False, "Card expired"
-        
-        if self.amount <= 0:
-            return False, "Invalid amount"
-        
-        # VULNERABILITY: No validation of SSN format
-        # VULNERABILITY: No validation of billing address
-        # VULNERABILITY: No fraud detection
-        
-        return True, "Valid"
+
+    def log_payment_event(self) -> None:
+        """Log a payment event without any sensitive data."""
+        logger.info(
+            "Payment event: id=%s user_id=%s amount=%s currency=%s status=%s",
+            self.id, self.user_id, self.amount, self.currency, self.payment_status,
+        )

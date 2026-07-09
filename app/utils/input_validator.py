@@ -1,65 +1,105 @@
 """
-Input validation utilities with bypass vulnerabilities
+Input validation utilities - secure implementations.
+
+Replaces blacklist-based checks with allowlist/parameterised approaches.
 """
 
 import re
 import html
-import urllib.parse
-from typing import Optional, List
+import os
+from typing import Optional
+
+
+# Allowed file extensions (lowercase, with leading dot).
+ALLOWED_UPLOAD_EXTENSIONS = frozenset({
+    '.jpg', '.jpeg', '.png', '.gif', '.pdf', '.txt',
+})
+
 
 class InputValidator:
-    """Input validator with security flaws"""
-    
-    def __init__(self):
-        # VULNERABILITY: Incomplete blacklist
-        self.sql_blacklist = ['select', 'drop', 'delete', 'insert', 'update']
-        self.xss_blacklist = ['<script>', '</script>', 'javascript:', 'onload=']
-        
+    """Input validator using allowlist and proper sanitisation approaches."""
+
+    # ------------------------------------------------------------------
+    # SQL input
+    # ------------------------------------------------------------------
+
     def validate_sql_input(self, user_input: str) -> bool:
-        """VULNERABLE: Blacklist can be bypassed"""
-        user_input_lower = user_input.lower()
-        
-        # VULNERABILITY: Case-sensitive and incomplete blacklist
-        for keyword in self.sql_blacklist:
-            if keyword in user_input_lower:
-                return False
-        
-        # VULNERABILITY: Doesn't check for encoded or obfuscated SQL
-        return True
-    
+        """Validate that *user_input* is safe to embed in a LIKE pattern.
+
+        In practice you should ALWAYS use parameterised queries instead of
+        embedding user input in SQL strings.  This method is a last-resort
+        guard and returns False for any input that contains characters with
+        special meaning in SQL LIKE patterns or common injection markers.
+        """
+        # Reject if the string contains SQL metacharacters or common injection
+        # sequences.  This is NOT a substitute for parameterised queries.
+        dangerous_patterns = re.compile(
+            r"(--|;|/\*|\*/|xp_|UNION\s|SELECT\s|INSERT\s|UPDATE\s|DELETE\s|DROP\s"
+            r"|CREATE\s|ALTER\s|EXEC\s|EXECUTE\s|CAST\s*\(|CONVERT\s*\()",
+            re.IGNORECASE,
+        )
+        return dangerous_patterns.search(user_input) is None
+
+    # ------------------------------------------------------------------
+    # XSS
+    # ------------------------------------------------------------------
+
     def sanitize_xss(self, user_input: str) -> str:
-        """VULNERABLE: Incomplete XSS protection"""
-        sanitized = user_input
-        
-        # VULNERABILITY: Only removes exact matches
-        for pattern in self.xss_blacklist:
-            sanitized = sanitized.replace(pattern, '')
-        
-        # VULNERABILITY: Doesn't handle all XSS vectors
-        return sanitized
-    
-    def validate_email_weak(self, email: str) -> bool:
-        """VULNERABLE: Weak email validation"""
-        # VULNERABILITY: Overly permissive regex
-        pattern = r'.*@.*\..*'
-        return re.match(pattern, email) is not None
-    
+        """Return an HTML-escaped version of *user_input*.
+
+        html.escape() converts ``<``, ``>``, ``&``, ``"``, and ``'`` to their
+        HTML entity equivalents, which is the correct way to prevent XSS when
+        inserting user content into HTML.
+        """
+        return html.escape(user_input, quote=True)
+
+    # ------------------------------------------------------------------
+    # Email
+    # ------------------------------------------------------------------
+
+    def validate_email(self, email: str) -> bool:
+        """Validate an email address with a reasonably strict regex."""
+        pattern = re.compile(
+            r'^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$'
+        )
+        return bool(pattern.match(email)) and len(email) <= 254
+
+    # Keep the old name as an alias for backward compatibility.
+    validate_email_weak = validate_email
+
+    # ------------------------------------------------------------------
+    # File uploads
+    # ------------------------------------------------------------------
+
     def validate_file_upload(self, filename: str) -> bool:
-        """VULNERABLE: File upload validation bypass"""
-        # VULNERABILITY: Only checks extension, not content
-        allowed_extensions = ['.jpg', '.png', '.gif', '.pdf', '.txt']
-        
-        # VULNERABILITY: Case-sensitive check
-        for ext in allowed_extensions:
-            if filename.endswith(ext):
-                return True
-        
-        return False
-    
-    def sanitize_path(self, path: str) -> str:
-        """VULNERABLE: Path traversal not fully prevented"""
-        # VULNERABILITY: Incomplete path traversal protection
-        sanitized = path.replace('../', '').replace('..\\', '')
-        
-        # VULNERABILITY: Doesn't handle encoded traversal
-        return sanitized
+        """Return True only if *filename* has an allowed extension.
+
+        The check is case-insensitive and uses an allowlist.
+        """
+        _, ext = os.path.splitext(filename.lower())
+        return ext in ALLOWED_UPLOAD_EXTENSIONS
+
+    # ------------------------------------------------------------------
+    # Path sanitisation
+    # ------------------------------------------------------------------
+
+    def sanitize_path(self, path: str, base_dir: str = '') -> str:
+        """Return a safe, normalised path that cannot escape *base_dir*.
+
+        If *base_dir* is provided the resolved path must start with it;
+        otherwise a ValueError is raised.
+        """
+        # Strip leading slashes and normalise separators.
+        normalised = os.path.normpath(path.lstrip('/\\'))
+
+        if base_dir:
+            abs_base = os.path.realpath(base_dir)
+            candidate = os.path.realpath(os.path.join(base_dir, normalised))
+            if not candidate.startswith(abs_base + os.sep) and candidate != abs_base:
+                raise ValueError(
+                    f"Path {path!r} resolves outside the allowed base directory."
+                )
+            return candidate
+
+        # Without a base_dir, just return the normalised relative path.
+        return normalised

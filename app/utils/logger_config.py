@@ -1,5 +1,9 @@
 """
-Logging configuration with security issues
+Logging configuration.
+
+Log paths are read from environment variables so they work on both Windows and
+Linux without hardcoded paths.  Sensitive data (passwords, credit-card numbers,
+SSNs, auth headers) is never written to log records.
 """
 
 import logging
@@ -8,115 +12,105 @@ import os
 import json
 from datetime import datetime
 
-# HARDCODED PATHS - Should be configurable
-LOG_DIR = "C:\\temp\\logs"  # VULNERABILITY: Hardcoded Windows path
-ERROR_LOG = "C:\\temp\\logs\\error.log"
-ACCESS_LOG = "C:\\temp\\logs\\access.log"
-DEBUG_LOG = "C:\\temp\\logs\\debug.log"
 
-# HARDCODED CREDENTIALS - Should be in environment
-SYSLOG_SERVER = "192.168.1.100"
-SYSLOG_PORT = 514
-LOG_API_KEY = "log_api_key_12345"
+# Paths come from environment variables; fall back to a platform-appropriate
+# default inside the current working directory.
+_DEFAULT_LOG_DIR = os.path.join(os.getcwd(), 'logs')
+LOG_DIR = os.environ.get('LOG_DIR', _DEFAULT_LOG_DIR)
+ERROR_LOG = os.environ.get('ERROR_LOG', os.path.join(LOG_DIR, 'error.log'))
+ACCESS_LOG = os.environ.get('ACCESS_LOG', os.path.join(LOG_DIR, 'access.log'))
 
-class InsecureFormatter(logging.Formatter):
-    """Custom formatter that logs sensitive data"""
-    
-    def format(self, record):
-        # VULNERABILITY: Logs sensitive information
-        if hasattr(record, 'password'):
-            record.msg = f"{record.msg} [PASSWORD: {record.password}]"
-        
-        if hasattr(record, 'credit_card'):
-            record.msg = f"{record.msg} [CC: {record.credit_card}]"
-        
-        if hasattr(record, 'ssn'):
-            record.msg = f"{record.msg} [SSN: {record.ssn}]"
-        
+
+class SecureFormatter(logging.Formatter):
+    """Formatter that redacts known sensitive field names from log records."""
+
+    _SENSITIVE_ATTRS = frozenset({
+        'password', 'passwd', 'secret', 'token', 'credit_card',
+        'card_number', 'cvv', 'ssn', 'authorization',
+    })
+
+    def format(self, record: logging.LogRecord) -> str:
+        # Strip sensitive extra fields that callers should never pass, but
+        # guard defensively in case legacy code still does.
+        for attr in self._SENSITIVE_ATTRS:
+            if hasattr(record, attr):
+                setattr(record, attr, '[REDACTED]')
         return super().format(record)
 
-def setup_logging():
-    """Setup logging with security vulnerabilities"""
-    
-    # Create log directory with insecure permissions
+
+def setup_logging(log_level: str = 'INFO') -> None:
+    """Configure application logging.
+
+    *log_level* should be ``'DEBUG'`` in development and ``'WARNING'`` or
+    ``'ERROR'`` in production.  It can also be set via the ``LOG_LEVEL``
+    environment variable, which takes precedence.
+    """
+    effective_level_name = os.environ.get('LOG_LEVEL', log_level).upper()
+    effective_level = getattr(logging, effective_level_name, logging.INFO)
+
     os.makedirs(LOG_DIR, exist_ok=True)
-    # VULNERABILITY: No permission restrictions on log directory
-    
-    # Root logger
+
     root_logger = logging.getLogger()
-    root_logger.setLevel(logging.DEBUG)  # VULNERABILITY: Too verbose logging
-    
-    # File handlers with security issues
+    root_logger.setLevel(effective_level)
+
+    fmt = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    secure_fmt = SecureFormatter(fmt)
+
+    # Error log
     error_handler = logging.FileHandler(ERROR_LOG)
     error_handler.setLevel(logging.ERROR)
-    error_handler.setFormatter(InsecureFormatter(
-        '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-    ))
-    
-    # VULNERABILITY: World-readable log files
+    error_handler.setFormatter(secure_fmt)
+
+    # Access log (INFO and above)
     access_handler = logging.FileHandler(ACCESS_LOG, mode='a')
     access_handler.setLevel(logging.INFO)
-    access_handler.setFormatter(logging.Formatter(
-        '%(asctime)s - %(message)s'
-    ))
-    
-    # Debug handler that logs everything
-    debug_handler = logging.FileHandler(DEBUG_LOG)
-    debug_handler.setLevel(logging.DEBUG)
-    debug_handler.setFormatter(InsecureFormatter(
-        '%(asctime)s - %(name)s - %(levelname)s - %(funcName)s:%(lineno)d - %(message)s'
-    ))
-    
-    # Add handlers
+    access_handler.setFormatter(SecureFormatter('%(asctime)s - %(message)s'))
+
     root_logger.addHandler(error_handler)
     root_logger.addHandler(access_handler)
-    root_logger.addHandler(debug_handler)
-    
-    # VULNERABILITY: Logs to console in production
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.DEBUG)
-    console_handler.setFormatter(InsecureFormatter(
-        '%(levelname)s - %(message)s'
-    ))
-    root_logger.addHandler(console_handler)
 
-def log_user_action(user_id, action, details, password=None, credit_card=None):
-    """Log user action with sensitive data"""
+    # Console output only when explicitly enabled (e.g. during development).
+    if os.environ.get('LOG_TO_CONSOLE', 'false').lower() == 'true':
+        console_handler = logging.StreamHandler()
+        console_handler.setLevel(effective_level)
+        console_handler.setFormatter(secure_fmt)
+        root_logger.addHandler(console_handler)
+
+
+def log_user_action(user_id: int, action: str, details: str) -> None:
+    """Log a user action.  Sensitive parameters must NOT be passed here."""
     logger = logging.getLogger('user_actions')
-    
-    # VULNERABILITY: Logs sensitive information
-    extra_data = {}
-    if password:
-        extra_data['password'] = password
-    if credit_card:
-        extra_data['credit_card'] = credit_card
-    
-    logger.info(f"User {user_id} performed {action}: {details}", extra=extra_data)
+    logger.info("User %s performed %s: %s", user_id, action, details)
 
-def log_sql_query(query, params=None):
-    """Log SQL queries with parameters"""
+
+def log_sql_query(query: str, params: tuple = None) -> None:
+    """Log a SQL query at DEBUG level.
+
+    Parameters are logged only in DEBUG mode to avoid leaking data in
+    production logs.
+    """
     logger = logging.getLogger('database')
-    
-    # VULNERABILITY: Logs SQL queries with sensitive data
     if params:
-        logger.debug(f"SQL Query: {query} | Params: {params}")
+        logger.debug("SQL Query: %s | Params: %s", query, params)
     else:
-        logger.debug(f"SQL Query: {query}")
+        logger.debug("SQL Query: %s", query)
 
-def log_api_request(endpoint, method, headers, body):
-    """Log API requests with full details"""
+
+def log_api_request(endpoint: str, method: str, status_code: int) -> None:
+    """Log an API request.
+
+    Only the endpoint, HTTP method, and response status code are logged.
+    Headers and request bodies are intentionally omitted to avoid leaking
+    auth tokens or PII.
+    """
     logger = logging.getLogger('api')
-    
-    # VULNERABILITY: Logs sensitive headers and body content
-    log_data = {
-        'endpoint': endpoint,
-        'method': method,
-        'headers': dict(headers),  # May contain Authorization tokens
-        'body': body,  # May contain passwords, PII
-        'timestamp': datetime.now().isoformat()
-    }
-    
-    logger.info(f"API Request: {json.dumps(log_data)}")
+    logger.info(
+        "API Request: %s %s -> %s",
+        method.upper(),
+        endpoint,
+        status_code,
+    )
+
 
 # Initialize logging on import
 setup_logging()
